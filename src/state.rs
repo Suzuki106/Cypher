@@ -7,6 +7,7 @@ use chrono::{DateTime, Local};
 use uuid::Uuid;
 use serde::{Serialize, Deserialize};
 use tokio::sync::mpsc;
+use serde_json::Value;
 
 use crate::config::Config;
 use crate::api::types::Message;
@@ -45,7 +46,7 @@ pub struct AppState {
     pub session_selector_selected: usize,
     pub show_rollback_selector: bool,
     pub rollback_selected: usize,
-    // 思考模式
+    // 思考模式：默认开启
     pub thinking_mode: bool,
     pub think_content: String,
     // 自动滚动到底部
@@ -196,7 +197,7 @@ impl AppState {
             session_selector_selected: current_session,
             show_rollback_selector: false,
             rollback_selected: 0,
-            thinking_mode: false,
+            thinking_mode: true, // 默认开启思考模式
             think_content: String::new(),
             auto_scroll: true,
             max_scroll: 0,
@@ -212,171 +213,53 @@ impl AppState {
         &mut self.sessions[self.current_session]
     }
 
-    pub fn append_stream_chunk(&mut self, chunk: String) {
-        // 如果有思考模式，尝试解析 <think> 标签
-        if self.thinking_mode {
-            if let Some((think, main)) = self.extract_think_blocks(&chunk) {
-                // 追加思考内容
-                if !think.is_empty() {
-                    self.think_content.push_str(&think);
-                }
-                // 追加正文内容（已移除所有 think 块）
-                if !main.is_empty() {
-                    if let Some(last_msg) = self.current_session_mut().messages.last_mut() {
-                        if last_msg.role == "assistant" {
-                            last_msg.content.push_str(&main);
-                        }
-                    }
-                }
-            } else {
-                // 没有 think 标签，直接追加整个 chunk 到正文
-                if let Some(last_msg) = self.current_session_mut().messages.last_mut() {
-                    if last_msg.role == "assistant" {
-                        last_msg.content.push_str(&chunk);
-                    }
-                }
-            }
-        } else {
-            if let Some(last_msg) = self.current_session_mut().messages.last_mut() {
-                if last_msg.role == "assistant" {
-                    last_msg.content.push_str(&chunk);
-                }
-            }
-        }
+    // 添加用户消息到会话（立即显示）
+    pub fn append_user_message(&mut self, input: &str) {
+        let user_msg = Message::new("user", input);
+        self.current_session_mut().messages.push(user_msg);
+        self.current_session_mut().updated_at = Local::now();
         self.auto_scroll = true;
-    }
-
-    // 提取所有 <think>...</think> 块，返回 (思考内容拼接, 移除think块后的正文)
-    fn extract_think_blocks(&self, content: &str) -> Option<(String, String)> {
-        let mut think_parts = String::new();
-        let mut main_parts = String::new();
-        let mut rest = content;
-        let mut found_any = false;
-
-        while let Some(start) = rest.find("<think>") {
-            found_any = true;
-            // 查找对应的闭合标签
-            let end = rest.find("</think>")?;
-            if start < end {
-                // 提取思考内容
-                think_parts.push_str(&rest[start + 7..end]);
-                // 拼接 <think> 之前的部分
-                main_parts.push_str(&rest[..start]);
-                // 跳过整个 <think>...</think> 块
-                rest = &rest[end + 8..];
-            } else {
-                // 异常，找不到闭合，直接退出
-                return None;
-            }
-        }
-
-        if found_any {
-            // 拼接剩余的 rest 到 main_parts
-            main_parts.push_str(rest);
-            Some((think_parts, main_parts))
-        } else {
-            None
-        }
-    }
-
-    pub fn process_input(
-        &mut self,
-        input: &str,
-        event_tx: &mpsc::UnboundedSender<Event>,
-    ) {
-        // 如果输入以 ! 开头，执行终端命令
-        if input.starts_with('!') {
-            self.execute_terminal_command(&input[1..]);
-            return;
-        }
-
-        if input.starts_with('/') {
-            crate::command::execute(self, input);
-            return;
-        }
-
-        // 构建发送给 API 的消息列表，确保 system_prompt 存在且严格
-        let mut req_messages = Vec::new();
-        let mut system_prompt = self.config.system_prompt.clone()
-            .unwrap_or_else(|| {
-                "You are an AI assistant in a terminal TUI environment. You MUST output ONLY PLAIN TEXT. STRICTLY FORBIDDEN: Do NOT use any Markdown formatting (**bold**, *italic*, `code`, # headers, - bullets, etc.). Be CONCISE: Limit answers to at most 3-5 sentences unless the user explicitly asks for more details. Use short, direct sentences. Avoid unnecessary explanations. If you need emphasis, use CAPITALIZATION or plain words, never asterisks or backticks. When thinking mode is enabled, you MUST output your internal reasoning inside <think>...</think> tags FIRST, then provide the final answer after the closing tag. ALWAYS use <think>...</think> even if your reasoning is empty. Never omit the tags.".to_string()
-            });
-
-        // 如果思考模式开启，追加指令
-        if self.thinking_mode {
-            system_prompt.push_str(" You MUST output your thinking process inside <think>...</think> tags first, then provide the final answer after the closing tag. Never omit the tags.");
-        }
-
-        req_messages.push(Message {
-            role: "system".to_string(),
-            content: system_prompt,
-        });
-
-        for msg in &self.current_session().messages {
-            req_messages.push(msg.clone());
-        }
-        let user_msg = Message {
-            role: "user".to_string(),
-            content: input.to_string(),
-        };
-        req_messages.push(user_msg.clone());
-
-        // 添加到当前会话
-        let session = self.current_session_mut();
-        session.messages.push(user_msg.clone());
-        session.updated_at = Local::now();
-        let assistant_msg = Message {
-            role: "assistant".to_string(),
-            content: String::new(),
-        };
-        session.messages.push(assistant_msg);
-        session.updated_at = Local::now();
-        self.auto_scroll = true;
-        self.streaming = true;
-
         let _ = self.save_current_session();
-
-        // 标题生成
-        let session_id = self.current_session().id;
-        if !self.current_session().title_generated {
-            let config = self.config.clone();
-            let messages_for_title = req_messages.clone();
-            let event_tx = event_tx.clone();
-            tokio::spawn(async move {
-                match crate::api::client::generate_session_title(&config, messages_for_title).await {
-                    Ok(title) => {
-                        let _ = event_tx.send(Event::SessionTitle(session_id, title));
-                    }
-                    Err(_) => {}
-                }
-            });
-        }
-
-        // 发起非流式请求（一次性获取完整回答）
-        let config = self.config.clone();
-        let messages = req_messages.clone();
-        let event_tx = event_tx.clone();
-        tokio::spawn(async move {
-            match crate::api::client::chat(&config, messages).await {
-                Ok(content) => {
-                    let _ = event_tx.send(Event::ApiChunk(content));
-                    let _ = event_tx.send(Event::ApiDone);
-                }
-                Err(err) => {
-                    let _ = event_tx.send(Event::ApiError(err.to_string()));
-                }
-            }
-        });
     }
 
-    // 执行终端命令，支持 cd 等持久操作
-    fn execute_terminal_command(&mut self, cmd: &str) {
+    // 附加内容到当前会话的最后一条 assistant 消息（兼容性方法）
+    pub fn append_stream_chunk(&mut self, chunk: String) {
+        if let Some(last_msg) = self.current_session_mut().messages.last_mut() {
+            if last_msg.role == "assistant" {
+                last_msg.content.push_str(&chunk);
+            }
+        }
+    }
+
+    // 执行工具调用，返回工具结果字符串
+    fn execute_tool(&mut self, name: &str, args: &Value) -> Result<String> {
+        match name {
+            "run_terminal_command" => {
+                // 处理 args 可能是字符串或对象的情况
+                let cmd = if args.is_string() {
+                    let s = args.as_str().unwrap_or("");
+                    let v: Value = serde_json::from_str(s).unwrap_or(Value::Null);
+                    v.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string()
+                } else {
+                    args.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string()
+                };
+                if cmd.is_empty() {
+                    return Ok("Error: missing command argument".to_string());
+                }
+                Ok(self.execute_terminal_command(&cmd))
+            }
+            _ => Err(anyhow::anyhow!("Unknown tool: {}", name)),
+        }
+    }
+
+    // 执行终端命令（原有逻辑），并返回结果字符串
+    fn execute_terminal_command(&mut self, cmd: &str) -> String {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
-            return;
+            return String::new();
         }
 
-        // 如果命令是 cd，需要特殊处理（改变 cwd）
+        // 如果是 cd，持久化 cwd
         if let Some(path) = trimmed.strip_prefix("cd ") {
             let new_cwd = if path.is_empty() {
                 self.cwd.clone()
@@ -389,18 +272,14 @@ impl AppState {
                 }
             };
             self.cwd = new_cwd;
-            // 向会话添加一条 system 消息表示当前目录
-            let msg = Message {
-                role: "system".to_string(),
-                content: format!("$ cd {}\n(当前目录: {})", path, self.cwd.display()),
-            };
-            self.current_session_mut().messages.push(msg);
+            let msg = format!("$ cd {}\n(当前目录: {})", path, self.cwd.display());
+            self.current_session_mut().messages.push(Message::new("system", &msg));
             self.auto_scroll = true;
             let _ = self.save_current_session();
-            return;
+            return msg;
         }
 
-        // 其他命令：在 cwd 下执行
+        // 执行其他命令
         let output = std::process::Command::new("sh")
             .arg("-c")
             .arg(cmd)
@@ -419,12 +298,109 @@ impl AppState {
             stdout.trim().to_string()
         };
 
-        // 将命令和输出作为一条 system 消息加入会话
-        let terminal_msg = Message {
-            role: "system".to_string(),
-            content: format!("$ {}\n{}", cmd, result),
-        };
-        self.current_session_mut().messages.push(terminal_msg);
+        let msg = format!("$ {}\n{}", cmd, result);
+        self.current_session_mut().messages.push(Message::new("system", &msg));
+        self.auto_scroll = true;
+        let _ = self.save_current_session();
+        msg
+    }
+
+    // 处理用户输入（异步，执行 ReAct 循环）
+    pub async fn process_input(
+        &mut self,
+        _input: &str, // 参数未使用，避免警告
+        event_tx: &mpsc::UnboundedSender<Event>,
+    ) {
+        // 用户消息已由 app.rs 添加，这里不再添加
+
+        // 构建发送给 API 的消息列表
+        let mut req_messages = Vec::new();
+        let system_prompt = self.config.system_prompt.clone()
+            .unwrap_or_else(default_system_prompt);
+        req_messages.push(Message::new("system", &system_prompt));
+
+        // 添加历史消息（包括刚添加的 user 消息）
+        for msg in &self.current_session().messages {
+            req_messages.push(msg.clone());
+        }
+
+        // 标题生成（异步执行）
+        let session_id = self.current_session().id;
+        if !self.current_session().title_generated {
+            let config = self.config.clone();
+            let messages_for_title = req_messages.clone();
+            let event_tx = event_tx.clone();
+            tokio::spawn(async move {
+                match crate::api::client::generate_session_title(&config, messages_for_title).await {
+                    Ok(title) => {
+                        let _ = event_tx.send(Event::SessionTitle(session_id, title));
+                    }
+                    Err(_) => {}
+                }
+            });
+        }
+
+        // ReAct 循环
+        let config = self.config.clone();
+        let max_iterations = 10; // 防止死循环
+        let mut final_content = String::new();
+
+        for _ in 0..max_iterations {
+            match crate::api::client::chat(&config, req_messages.clone()).await {
+                Ok(result) => {
+                    // 将 assistant 回复加入消息列表
+                    let mut assistant_msg = Message::new("assistant", &result.content);
+                    if !result.tool_calls.is_empty() {
+                        assistant_msg.tool_calls = Some(result.tool_calls.clone());
+                    }
+                    req_messages.push(assistant_msg.clone());
+
+                    // 如果没有任何工具调用，任务完成
+                    if result.tool_calls.is_empty() {
+                        final_content = result.content;
+                        break;
+                    }
+
+                    // 执行每个工具调用，并将结果作为 tool 消息加入消息列表
+                    for tool_call in &result.tool_calls {
+                        // 使用嵌套的 function 字段访问名称和参数
+                        let tool_result = self.execute_tool(&tool_call.function.name, &tool_call.function.arguments);
+                        let content = tool_result.unwrap_or_else(|e| format!("Error: {}", e));
+
+                        // 注意：execute_terminal_command 内部已经将命令和输出作为 system 消息添加到了会话，
+                        // 这里不需要再次添加重复的 system 消息，只需将工具结果作为 role=tool 的消息加入 API 消息列表
+                        let tool_msg = Message {
+                            role: "tool".to_string(),
+                            content: content.clone(),
+                            tool_calls: None,
+                            tool_call_id: Some(tool_call.id.clone()),
+                        };
+                        req_messages.push(tool_msg);
+                    }
+
+                    // 继续循环，让 AI 观察结果后决定下一步
+                }
+                Err(err) => {
+                    final_content = format!("Error: {}", err);
+                    break;
+                }
+            }
+        }
+
+        // 如果循环因达到最大次数退出但仍有 tool_calls，可能需要处理
+        if final_content.is_empty() {
+            final_content = "ReAct loop exceeded max iterations.".to_string();
+        }
+
+        // 更新会话：添加最终 assistant 消息
+        let session = self.current_session_mut();
+        session.messages.push(Message::new("assistant", &final_content));
+        session.updated_at = Local::now();
+
+        // 发送事件通知 UI 更新（只发送 ApiDone）
+        let _ = event_tx.send(Event::ApiDone);
+
+        self.streaming = false;
         self.auto_scroll = true;
         let _ = self.save_current_session();
     }
@@ -553,4 +529,25 @@ impl AppState {
         let session = self.current_session();
         self.save_session(session)
     }
+}
+
+// 默认系统提示的辅助函数（与 config.rs 中的 default_system_prompt 保持一致）
+fn default_system_prompt() -> String {
+    "You are an AI assistant in a terminal TUI environment with ReAct capability. \
+     You MUST output ONLY PLAIN TEXT. \
+     STRICTLY FORBIDDEN: Do NOT use any Markdown formatting (**bold**, *italic*, `code`, # headers, - bullets, etc.). \
+     Be CONCISE: Limit answers to at most 3-5 sentences unless the user explicitly asks for more details. \
+     Use short, direct sentences. Avoid unnecessary explanations. \
+     If you need emphasis, use CAPITALIZATION or plain words, never asterisks or backticks. \
+     THINKING MODE IS ALWAYS ON: You MUST output your internal reasoning inside <think>...</think> tags FIRST, \
+     then provide the final answer after the closing tag. \
+     ALWAYS use <think>...</think> even if your reasoning is empty. Never omit the tags. \
+     You have access to tools. If you need to execute a terminal command, call the run_terminal_command tool. \
+     For tasks like 'write a C++ program and run it', follow the ReAct loop: \
+     1. Think inside <think> about what to do. \
+     2. Act by calling the appropriate tool (e.g., create file, compile, run). \
+     3. Observe the tool result. \
+     4. Repeat until the task is complete. \
+     Always incorporate tool results into your final answer."
+        .to_string()
 }

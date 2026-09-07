@@ -8,10 +8,7 @@ pub fn execute(state: &mut AppState, input: &str) {
 
     match parts[0] {
         "/help" => {
-            state.current_session_mut().messages.push(crate::api::types::Message {
-                role: "system".to_string(),
-                content: help_text().to_string(),
-            });
+            state.current_session_mut().messages.push(crate::api::types::Message::new("system", help_text()));
         }
         "/new" => {
             state.create_new_session();
@@ -38,25 +35,9 @@ pub fn execute(state: &mut AppState, input: &str) {
         "/session" => {
             state.open_session_selector();
         }
-        "/think" => {
-            state.thinking_mode = !state.thinking_mode;
-            if state.thinking_mode {
-                state.current_session_mut().messages.push(crate::api::types::Message {
-                    role: "system".to_string(),
-                    content: "思考模式已开启".to_string(),
-                });
-            } else {
-                state.current_session_mut().messages.push(crate::api::types::Message {
-                    role: "system".to_string(),
-                    content: "思考模式已关闭".to_string(),
-                });
-            }
-        }
+        // /think 指令已删除（思考模式默认开启）
         _ => {
-            state.current_session_mut().messages.push(crate::api::types::Message {
-                role: "system".to_string(),
-                content: format!("Unknown command: {}", parts[0]),
-            });
+            state.current_session_mut().messages.push(crate::api::types::Message::new("system", &format!("Unknown command: {}", parts[0])));
         }
     }
 }
@@ -71,6 +52,5 @@ fn help_text() -> &'static str {
 /save <path>   保存当前会话到JSON文件
 /session       打开会话选择器
 /rollback      打开回退选择器
-/think         切换思考模式（显示AI思考过程）
 "#
 }

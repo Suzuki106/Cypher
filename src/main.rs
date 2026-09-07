@@ -1,5 +1,6 @@
 use std::io;
 use std::panic;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -10,6 +11,7 @@ use crossterm::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use tokio::sync::Mutex;
 
 mod app;
 mod config;
@@ -20,6 +22,7 @@ mod history;
 mod utils;
 mod api;
 mod ui;
+mod tools;
 
 use crate::app::App;
 use crate::config::Config;
@@ -59,7 +62,7 @@ async fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let events = EventHandler::new(100); // 100ms tick 提升流畅度
-    let state = AppState::new(config)?;
+    let state = Arc::new(Mutex::new(AppState::new(config)?));
 
     let res = App::new().run(&mut terminal, events, state).await;
 

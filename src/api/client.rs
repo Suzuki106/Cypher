@@ -3,19 +3,34 @@ use reqwest::Client;
 use serde_json::Value;
 
 use crate::config::Config;
-use crate::api::types::{ChatRequest, Message};
+use crate::api::types::{ChatRequest, Message, ToolDefinition, ToolDefinitionFunction, ToolCall, ToolCallFunction, ChatResult};
 
-pub async fn chat(config: &Config, messages: Vec<Message>) -> Result<String> {
+pub async fn chat(config: &Config, messages: Vec<Message>) -> Result<ChatResult> {
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(config.timeout_secs))
         .build()?;
+
+    // 构建正确的工具定义列表（包含 type 和 function 嵌套结构）
+    let tools = if !config.tools.is_empty() {
+        Some(config.tools.iter().map(|t| ToolDefinition {
+            r#type: "function".to_string(),
+            function: ToolDefinitionFunction {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                parameters: t.parameters.clone(),
+            },
+        }).collect())
+    } else {
+        None
+    };
 
     let request = ChatRequest {
         model: config.model.clone(),
         messages,
         max_tokens: config.max_tokens,
         temperature: config.temperature,
-        stream: false, // 非流式
+        stream: false,
+        tools,
     };
 
     let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
@@ -35,16 +50,35 @@ pub async fn chat(config: &Config, messages: Vec<Message>) -> Result<String> {
     }
 
     let data: Value = resp.json().await.context("Failed to parse response")?;
-    let content = data
+    let msg = data
         .get("choices")
         .and_then(|c| c.get(0))
         .and_then(|choice| choice.get("message"))
-        .and_then(|msg| msg.get("content"))
-        .and_then(|c| c.as_str())
-        .map(|s| s.to_string())
+        .cloned()
         .unwrap_or_default();
 
-    Ok(content)
+    let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
+
+    // 正确解析 tool_calls，包含 id, type, function (name, arguments)
+    let tool_calls = msg.get("tool_calls")
+        .and_then(|tc| tc.as_array())
+        .map(|arr| {
+            arr.iter().filter_map(|item| {
+                let id = item.get("id")?.as_str()?.to_string();
+                let r#type = item.get("type")?.as_str()?.to_string();
+                let function = item.get("function")?;
+                let name = function.get("name")?.as_str()?.to_string();
+                let arguments = function.get("arguments").cloned().unwrap_or(Value::Null);
+                Some(ToolCall {
+                    id,
+                    r#type,
+                    function: ToolCallFunction { name, arguments },
+                })
+            }).collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    Ok(ChatResult { content, tool_calls })
 }
 
 pub async fn generate_session_title(
@@ -61,6 +95,7 @@ pub async fn generate_session_title(
         max_tokens: 50,
         temperature: 0.3,
         stream: false,
+        tools: None, // 标题生成不需要工具
     };
 
     let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
