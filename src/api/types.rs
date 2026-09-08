@@ -73,6 +73,7 @@ pub struct ChatResponse {
     pub created: u64,
     pub model: String,
     pub choices: Vec<Choice>,
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,9 +83,18 @@ pub struct Choice {
     pub finish_reason: Option<String>,
 }
 
-// 封装模型返回的内容和工具调用
+// 新增：token 用量结构
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+// 封装模型返回的内容和工具调用以及 token 用量
 #[derive(Debug, Clone)]
 pub struct ChatResult {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
+    pub usage: Usage,
 }

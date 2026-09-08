@@ -344,6 +344,8 @@ impl AppState {
             let mut state = arc_state.lock().await;
             state.agent_state = AgentState::Generating;
             state.streaming = true;
+            // 发送 Tick 事件，让 UI 立即刷新
+            let _ = event_tx.send(Event::Tick);
         }
 
         let (config, initial_messages, cwd) = {
@@ -424,6 +426,7 @@ impl AppState {
                     state.show_error(err_msg.clone());
                     state.agent_state = AgentState::Error;
                     let _ = event_tx.send(Event::ApiError(err_msg));
+                    let _ = event_tx.send(Event::Tick);
                     return;
                 }
             };
@@ -435,6 +438,16 @@ impl AppState {
 
             let assistant_content = chat_result.content.clone();
             let tool_calls_vec = chat_result.tool_calls.clone();
+
+            // 更新当前会话的 token 使用量（累加）
+            {
+                let mut state = arc_state.lock().await;
+                let usage = chat_result.usage.clone();
+                state.current_session_mut().token_usage.prompt_tokens += usage.prompt_tokens;
+                state.current_session_mut().token_usage.completion_tokens += usage.completion_tokens;
+                state.current_session_mut().token_usage.total_tokens += usage.total_tokens;
+                let _ = event_tx.send(Event::Tick);
+            }
 
             let assistant_msg = Message {
                 role: "assistant".to_string(),
@@ -449,6 +462,7 @@ impl AppState {
                 state.current_session_mut().messages.push(assistant_msg.clone());
                 state.auto_scroll = true;
                 state.scroll_offset = 0;
+                let _ = event_tx.send(Event::Tick);
             }
 
             req_messages.push(assistant_msg);
@@ -462,6 +476,7 @@ impl AppState {
                 let mut state = arc_state.lock().await;
                 state.agent_state = AgentState::WaitingForTool;
                 state.streaming = true;
+                let _ = event_tx.send(Event::Tick);
             }
 
             for tool_call in &tool_calls_vec {
@@ -500,6 +515,7 @@ impl AppState {
                             state.current_session_mut().messages.push(message);
                             state.auto_scroll = true;
                             state.scroll_offset = 0;
+                            let _ = event_tx.send(Event::Tick);
                         }
                         tool_result_str = String::new();
                     } else {
@@ -529,6 +545,7 @@ impl AppState {
                             };
                             state.terminal_blocks.push(block);
                             block_idx_for_msg = Some(state.terminal_blocks.len() - 1);
+                            let _ = event_tx.send(Event::Tick);
                         }
                     }
                 } else if tool_name == "list_installed_skills" {
@@ -562,8 +579,8 @@ impl AppState {
                     state.current_session_mut().messages.push(tool_msg);
                     state.auto_scroll = true;
                     state.scroll_offset = 0;
+                    let _ = event_tx.send(Event::Tick);
                 }
-                let _ = event_tx.send(Event::Tick);
             }
         }
 
@@ -599,6 +616,7 @@ impl AppState {
             let _ = Self::save_session_async(session_to_save, dir).await;
         }
         let _ = event_tx.send(Event::ApiDone);
+        let _ = event_tx.send(Event::Tick);
         tracing::debug!("[STATE] process_input_async completed");
     }
 

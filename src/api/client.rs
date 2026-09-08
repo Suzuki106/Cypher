@@ -3,7 +3,7 @@ use reqwest::Client;
 use serde_json::Value;
 use std::time::Duration;
 
-use crate::api::types::{ChatRequest, Message, ToolDefinition, ToolDefinitionFunction, ToolCall, ToolCallFunction, ChatResult};
+use crate::api::types::{ChatRequest, Message, ToolDefinition, ToolDefinitionFunction, ToolCall, ToolCallFunction, ChatResult, Usage};
 use crate::config::Config;
 
 /// 非流式聊天（生成回复和工具调用）
@@ -85,7 +85,12 @@ pub async fn chat(config: &Config, messages: Vec<Message>) -> Result<ChatResult>
         })
         .unwrap_or_default();
 
-    Ok(ChatResult { content, tool_calls })
+    // 解析 token 用量（兼容缺失情况）
+    let usage = data.get("usage").and_then(|u| {
+        serde_json::from_value::<Usage>(u.clone()).ok()
+    }).unwrap_or_default();
+
+    Ok(ChatResult { content, tool_calls, usage })
 }
 
 /// 生成会话标题（非流式）

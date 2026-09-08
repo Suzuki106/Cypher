@@ -6,7 +6,7 @@ pub fn main_layout(area: Rect) -> Vec<Rect> {
         .constraints([
             Constraint::Min(3),   // chat
             Constraint::Length(3), // input
-            Constraint::Length(2), // status
+            Constraint::Length(3), // status（原为2，高度不足导致内容被边框裁剪）
         ])
         .split(area)
         .to_vec()
