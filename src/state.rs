@@ -16,6 +16,7 @@ use crate::event::Event;
 use crate::skills::SkillManager;
 
 use tokio::process::Command as TokioCommand;
+use tokio::fs;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -225,7 +226,7 @@ impl AppState {
         self.current_session_mut().updated_at = Local::now();
         self.auto_scroll = true;
         self.scroll_offset = 0;
-        let _ = self.save_current_session();
+        // 不在此处保存，避免锁内IO
     }
 
     pub fn append_stream_chunk(&mut self, chunk: String) {
@@ -258,7 +259,7 @@ impl AppState {
             self.current_session_mut().messages.push(Message::new("system", &msg));
             self.auto_scroll = true;
             self.scroll_offset = 0;
-            let _ = self.save_current_session();
+            // 不保存
             return msg;
         }
 
@@ -285,7 +286,7 @@ impl AppState {
         self.current_session_mut().messages.push(Message::new("system", &msg));
         self.auto_scroll = true;
         self.scroll_offset = 0;
-        let _ = self.save_current_session();
+        // 不保存
         msg
     }
 
@@ -366,6 +367,11 @@ impl AppState {
                     let mut state = arc_state.lock().await;
                     state.show_error(err_msg.clone());
                     let _ = event_tx.send(Event::ApiError(err_msg));
+                    // 保存会话（异步，锁外）
+                    let session_to_save = state.current_session().clone();
+                    let dir = state.session_dir.clone();
+                    drop(state);
+                    let _ = Self::save_session_async(session_to_save, dir).await;
                     return;
                 }
             };
@@ -392,7 +398,7 @@ impl AppState {
                 state.streaming = true;
                 state.auto_scroll = true;
                 state.scroll_offset = 0;
-                let _ = state.save_current_session();
+                // 不保存，锁外统一保存
             }
             let _ = event_tx.send(Event::Tick);
 
@@ -441,7 +447,7 @@ impl AppState {
                             state.current_session_mut().messages.push(Message::new("system", &msg));
                             state.auto_scroll = true;
                             state.scroll_offset = 0;
-                            let _ = state.save_current_session();
+                            // 不保存
                         }
                         tool_result_str = String::new(); // 无额外输出
                     } else {
@@ -491,18 +497,19 @@ impl AppState {
                     tool_call_id: Some(tool_call.id.clone()),
                 };
                 req_messages.push(tool_msg.clone());
-                // 更新会话
+                // 更新会话（锁内，但只改内存，不保存）
                 {
                     let mut state = arc_state.lock().await;
                     state.current_session_mut().messages.push(tool_msg);
                     state.auto_scroll = true;
                     state.scroll_offset = 0;
-                    let _ = state.save_current_session();
+                    // 不保存
                 }
                 let _ = event_tx.send(Event::Tick);
             }
         }
 
+        // 循环结束，统一保存会话（在锁外异步保存）
         {
             let mut state = arc_state.lock().await;
             state.streaming = false;
@@ -524,9 +531,21 @@ impl AppState {
                     state.current_session_mut().messages.push(msg);
                 }
             }
-            let _ = state.save_current_session();
+            // 获取需要保存的 session 和目录
+            let session_to_save = state.current_session().clone();
+            let dir = state.session_dir.clone();
+            drop(state);
+            let _ = Self::save_session_async(session_to_save, dir).await;
         }
         let _ = event_tx.send(Event::ApiDone);
+    }
+
+    // 异步保存会话，避免在锁内执行IO
+    async fn save_session_async(session: Session, dir: PathBuf) -> Result<()> {
+        let json = serde_json::to_string_pretty(&session)?;
+        let path = dir.join(format!("{}.json", session.id));
+        fs::write(path, json).await?;
+        Ok(())
     }
 
     pub fn finish_stream(&mut self) {
@@ -535,7 +554,7 @@ impl AppState {
         self.scroll_offset = 0;
         let now = Local::now();
         self.current_session_mut().updated_at = now;
-        let _ = self.save_current_session();
+        // 不在此处保存，由 process_input_async 统一保存
     }
 
     pub fn show_error(&mut self, err: String) {
@@ -564,7 +583,7 @@ impl AppState {
         self.auto_scroll = true;
         self.scroll_offset = 0;
         self.max_scroll = 0;
-        let _ = self.save_current_session();
+        // 不保存，首次创建后由下一次任务保存
     }
 
     pub fn update_session_title(&mut self, session_id: Uuid, title: String) {
@@ -572,7 +591,12 @@ impl AppState {
             self.sessions[index].name = title;
             self.sessions[index].title_generated = true;
             let session = &self.sessions[index];
-            let _ = self.save_session(session);
+            // 异步保存
+            let dir = self.session_dir.clone();
+            let session_clone = session.clone();
+            tokio::spawn(async move {
+                let _ = Self::save_session_async(session_clone, dir).await;
+            });
         }
     }
 
@@ -642,7 +666,7 @@ impl AppState {
         self.auto_scroll = true;
         self.scroll_offset = 0;
         self.max_scroll = 0;
-        let _ = self.save_current_session();
+        // 不保存，由下一次任务统一保存
     }
 
     // Skill selector methods
@@ -671,7 +695,7 @@ impl AppState {
                 self.current_session_mut().messages.push(msg);
                 self.auto_scroll = true;
                 self.scroll_offset = 0;
-                let _ = self.save_current_session();
+                // 不保存
             }
         }
         self.close_skill_selector();
