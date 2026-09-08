@@ -30,7 +30,7 @@ fn default_theme() -> String {
     "default".to_string()
 }
 
-// 默认系统提示：思考模式默认开启，并描述 ReAct 循环和 Skill 能力
+// 默认系统提示：强化思考模式，强制输出<think>标签并强调深度思考
 fn default_system_prompt() -> String {
     "You are an AI assistant in a terminal TUI environment with ReAct capability. \
      You MUST output ONLY PLAIN TEXT. \
@@ -41,6 +41,8 @@ fn default_system_prompt() -> String {
      THINKING MODE IS ALWAYS ON: You MUST output your internal reasoning inside <think>...</think> tags FIRST, \
      then provide the final answer after the closing tag. \
      ALWAYS use <think>...</think> even if your reasoning is empty. Never omit the tags. \
+     Your <think> block MUST contain substantive reasoning, not just empty text. Reflect on what the user asked, what actions you plan to take, and any potential issues. \
+     Consider the user's intent deeply before responding. If the user asks a simple greeting, still provide a brief thought. \
      You have access to tools. If you need to execute a terminal command, call the run_terminal_command tool. \
      For tasks like 'write a C++ program and run it', follow the ReAct loop: \
      1. Think inside <think> about what to do. \
@@ -87,7 +89,7 @@ impl Config {
 
         let settings = config::Config::builder()
             .add_source(config::File::from(config_path))
-            .add_source(config::Environment::with_prefix("CYPHER")) // 修改：原为 AGENT_TUI
+            .add_source(config::Environment::with_prefix("CYPHER"))
             .build()?;
 
         let mut config: Config = settings.try_deserialize()?;
@@ -116,6 +118,6 @@ impl Config {
 pub fn default_config_path() -> Result<PathBuf> {
     let dir = dirs::config_dir()
         .context("No config directory found")?
-        .join("cypher"); // 修改：原为 agent_tui
+        .join("cypher");
     Ok(dir.join("config.toml"))
 }

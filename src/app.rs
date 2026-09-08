@@ -146,12 +146,6 @@ impl App {
                                                 }
                                                 if key.kind == crossterm::event::KeyEventKind::Press {
                                                     match key.code {
-                                                        crossterm::event::KeyCode::Char('p')
-                                                            if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
-                                                        {
-                                                            state.toggle_session_selector();
-                                                            needs_redraw = true;
-                                                        }
                                                         crossterm::event::KeyCode::Enter => {
                                                             if !current_state.is_idle() && current_state != AgentState::Interrupted {
                                                                 state.status.message = "AI 正在处理，请稍候...".to_string();
@@ -160,29 +154,39 @@ impl App {
                                                                 let input = state.input.take();
                                                                 if !input.is_empty() {
                                                                     let trimmed = input.trim();
-                                                                    let is_builtin = trimmed.starts_with('/') && {
-                                                                        let cmd = trimmed.split_whitespace().next().unwrap_or("");
-                                                                        matches!(cmd,
-                                                                            "/help" | "/new" | "/clear" | "/model" | "/save" |
-                                                                            "/rollback" | "/session" | "/skill"
-                                                                        )
-                                                                    };
-
-                                                                    if is_builtin {
-                                                                        command::execute(&mut state, &input);
-                                                                    } else {
-                                                                        state.append_user_message(&input);
-                                                                        state.status.message = "AI 正在处理...".to_string();
-                                                                        drop(state);
-                                                                        
-                                                                        let state_clone = Arc::clone(&state_arc);
-                                                                        let tx = event_sender.clone();
-                                                                        tokio::spawn(async move {
-                                                                            AppState::process_input_async(state_clone, tx).await;
-                                                                        });
-                                                                        
-                                                                        let mut state = state_arc.lock().await;
+                                                                    // 处理本地终端命令（以 ! 开头）
+                                                                    if trimmed.starts_with('!') {
+                                                                        let cmd = trimmed[1..].trim().to_string();
+                                                                        if !cmd.is_empty() {
+                                                                            // 本地执行命令（会将其作为 system 消息追加到会话）
+                                                                            state.execute_terminal_command(&cmd).await;
+                                                                        }
                                                                         needs_redraw = true;
+                                                                    } else {
+                                                                        let is_builtin = trimmed.starts_with('/') && {
+                                                                            let cmd = trimmed.split_whitespace().next().unwrap_or("");
+                                                                            matches!(cmd,
+                                                                                "/help" | "/new" | "/clear" | "/model" | "/save" |
+                                                                                "/rollback" | "/session" | "/skill"
+                                                                            )
+                                                                        };
+
+                                                                        if is_builtin {
+                                                                            command::execute(&mut state, &input);
+                                                                        } else {
+                                                                            state.append_user_message(&input);
+                                                                            state.status.message = "AI 正在处理...".to_string();
+                                                                            drop(state);
+
+                                                                            let state_clone = Arc::clone(&state_arc);
+                                                                            let tx = event_sender.clone();
+                                                                            tokio::spawn(async move {
+                                                                                AppState::process_input_async(state_clone, tx).await;
+                                                                            });
+
+                                                                            let mut state = state_arc.lock().await;
+                                                                            needs_redraw = true;
+                                                                        }
                                                                     }
                                                                 }
                                                             }

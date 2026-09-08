@@ -68,7 +68,7 @@ pub struct AppState {
     pub cwd: PathBuf,
     pub skill_manager: SkillManager,
     pub terminal_blocks: Vec<TerminalBlock>,
-    pub terminal_hit_areas: Vec<(u16, u16, usize)>, // (起始行, 结束行, 块索引)
+    pub terminal_hit_areas: Vec<(u16, u16, usize)>,
     pub cancel_request: Arc<AtomicBool>,
     pub last_ctrl_c: Option<Instant>,
     pub agent_state: AgentState,
@@ -266,7 +266,8 @@ impl AppState {
         }
     }
 
-    async fn execute_terminal_command(&mut self, cmd: &str) -> String {
+    // 修改：将 execute_terminal_command 改为 pub，并将普通命令的消息设为 tool 角色以便 UI 显示输出
+    pub async fn execute_terminal_command(&mut self, cmd: &str) -> String {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
             return String::new();
@@ -320,7 +321,8 @@ impl AppState {
         self.terminal_blocks.push(block);
         let block_idx = self.terminal_blocks.len() - 1;
 
-        let mut msg = Message::new("system", cmd);
+        // 修改：将消息角色从 "system" 改为 "tool"，并设置 terminal_index 指向 block
+        let mut msg = Message::new("tool", cmd);
         msg.terminal_index = Some(block_idx);
         self.current_session_mut().messages.push(msg);
         self.auto_scroll = true;
@@ -343,7 +345,6 @@ impl AppState {
             let mut state = arc_state.lock().await;
             state.agent_state = AgentState::Generating;
             state.streaming = true;
-            // 发送 Tick 事件，让 UI 立即刷新
             let _ = event_tx.send(Event::Tick);
         }
 
@@ -438,7 +439,7 @@ impl AppState {
             let assistant_content = chat_result.content.clone();
             let tool_calls_vec = chat_result.tool_calls.clone();
 
-            // 更新当前会话的 token 使用量（累加）
+            // 更新 token 用量
             {
                 let mut state = arc_state.lock().await;
                 let usage = chat_result.usage.clone();
@@ -796,6 +797,8 @@ fn default_system_prompt() -> String {
      THINKING MODE IS ALWAYS ON: You MUST output your internal reasoning inside <think>...</think> tags FIRST, \
      then provide the final answer after the closing tag. \
      ALWAYS use <think>...</think> even if your reasoning is empty. Never omit the tags. \
+     Your <think> block MUST contain substantive reasoning, not just empty text. Reflect on what the user asked, what actions you plan to take, and any potential issues. \
+     Consider the user's intent deeply before responding. If the user asks a simple greeting, still provide a brief thought. \
      You have access to tools. If you need to execute a terminal command, call the run_terminal_command tool. \
      For tasks like 'write a C++ program and run it', follow the ReAct loop: \
      1. Think inside <think> about what to do. \
