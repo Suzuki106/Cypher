@@ -6,7 +6,9 @@ pub fn execute(state: &mut AppState, input: &str) {
         return;
     }
 
-    match parts[0] {
+    let cmd = parts[0];
+
+    match cmd {
         "/help" => {
             state.current_session_mut().messages.push(crate::api::types::Message::new("system", help_text()));
         }
@@ -35,9 +37,26 @@ pub fn execute(state: &mut AppState, input: &str) {
         "/session" => {
             state.open_session_selector();
         }
-        // /think 指令已删除（思考模式默认开启）
+        "/skill" => {
+            // 像对话一样，由 System 输出 skills 列表
+            let skill_list = state.skill_manager.skills.clone();
+            let mut content = String::from("已安装的技能列表:\n");
+            for (i, skill) in skill_list.iter().enumerate() {
+                content.push_str(&format!("{}. {} (v{}) - {}\n", i + 1, skill.schema.name, skill.schema.version, skill.schema.description));
+            }
+            if content == "已安装的技能列表:\n" {
+                content = "当前没有安装任何技能。".to_string();
+            }
+            let msg = crate::api::types::Message::new("system", &content);
+            state.current_session_mut().messages.push(msg);
+            state.auto_scroll = true;
+            let _ = state.save_current_session();
+        }
+        // 其他以 `/` 开头的输入（例如技能指令）将不在此处理，由 app.rs 判定为普通用户消息
         _ => {
-            state.current_session_mut().messages.push(crate::api::types::Message::new("system", &format!("Unknown command: {}", parts[0])));
+            // 未知内置指令，仅提示错误，不处理技能（技能在 app.rs 中拦截）
+            let msg = crate::api::types::Message::new("system", &format!("Unknown command: {}", cmd));
+            state.current_session_mut().messages.push(msg);
         }
     }
 }
@@ -52,5 +71,7 @@ fn help_text() -> &'static str {
 /save <path>   保存当前会话到JSON文件
 /session       打开会话选择器
 /rollback      打开回退选择器
+/skill         由系统输出已安装技能列表
+/技能名        作为普通消息发送（AI 将自动读取技能内容并响应，例如 /interview 帮我做一场面试）
 "#
 }

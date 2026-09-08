@@ -1,4 +1,5 @@
 pub mod terminal;
+pub mod skills;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,5 +30,8 @@ impl Tool {
 
 // 默认工具列表
 pub fn default_tools() -> Vec<Tool> {
-    vec![terminal::terminal_tool()]
+    vec![
+        terminal::terminal_tool(),
+        skills::list_skills_tool(),
+    ]
 }

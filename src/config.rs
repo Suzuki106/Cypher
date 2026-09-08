@@ -30,7 +30,7 @@ fn default_theme() -> String {
     "default".to_string()
 }
 
-// 默认系统提示：思考模式默认开启，并描述 ReAct 循环
+// 默认系统提示：思考模式默认开启，并描述 ReAct 循环和 Skill 能力
 fn default_system_prompt() -> String {
     "You are an AI assistant in a terminal TUI environment with ReAct capability. \
      You MUST output ONLY PLAIN TEXT. \
@@ -47,7 +47,11 @@ fn default_system_prompt() -> String {
      2. Act by calling the appropriate tool (e.g., create file, compile, run). \
      3. Observe the tool result. \
      4. Repeat until the task is complete. \
-     Always incorporate tool results into your final answer."
+     Always incorporate tool results into your final answer. \
+     You also have access to skills. Skills are predefined knowledge or instruction files stored in the skills directory. \
+     You can list installed skills using the list_installed_skills tool. \
+     If a user asks about something that may be covered by a skill, you should check the skill list and read the relevant skill if needed. \
+     The skill content is available to you when you call the list_installed_skills tool, which returns the names, descriptions, and versions of all installed skills."
         .to_string()
 }
 
@@ -88,12 +92,10 @@ impl Config {
 
         let mut config: Config = settings.try_deserialize()?;
 
-        // 如果配置文件中没有 system_prompt 或为空，则强制使用默认严格提示词
         if config.system_prompt.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
             config.system_prompt = Some(default_system_prompt());
         }
 
-        // 如果工具列表为空，则使用默认工具
         if config.tools.is_empty() {
             config.tools = default_tools();
         }

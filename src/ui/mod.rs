@@ -41,4 +41,16 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
         f.render_widget(Clear, area);
         widgets::rollback_selector::draw(f, state, area);
     }
+
+    // 绘制技能选择器覆盖层
+    if state.show_skill_selector {
+        let area = Rect {
+            x: full_area.width / 4,
+            y: full_area.height / 4,
+            width: full_area.width / 2,
+            height: full_area.height / 2,
+        };
+        f.render_widget(Clear, area);
+        widgets::skill_selector::draw(f, state, area);
+    }
 }

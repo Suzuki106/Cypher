@@ -23,6 +23,7 @@ mod utils;
 mod api;
 mod ui;
 mod tools;
+mod skills;
 
 use crate::app::App;
 use crate::config::Config;
@@ -43,6 +44,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    dotenvy::dotenv().ok();
     panic::set_hook(Box::new(|panic_info| {
         disable_raw_mode().ok();
         execute!(io::stdout(), LeaveAlternateScreen).ok();

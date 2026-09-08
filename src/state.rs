@@ -6,12 +6,16 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 use uuid::Uuid;
 use serde::{Serialize, Deserialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::config::Config;
 use crate::api::types::Message;
 use crate::event::Event;
+use crate::skills::SkillManager;
+
+use tokio::process::Command as TokioCommand;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -46,15 +50,14 @@ pub struct AppState {
     pub session_selector_selected: usize,
     pub show_rollback_selector: bool,
     pub rollback_selected: usize,
-    // 思考模式：默认开启
+    pub show_skill_selector: bool,
+    pub skill_selector_selected: usize,
     pub thinking_mode: bool,
     pub think_content: String,
-    // 自动滚动到底部
     pub auto_scroll: bool,
-    // 当前最大滚动偏移（由绘制时更新）
     pub max_scroll: u16,
-    // 终端工作目录（持久化）
     pub cwd: PathBuf,
+    pub skill_manager: SkillManager,
 }
 
 #[derive(Debug)]
@@ -162,7 +165,6 @@ impl AppState {
             }
         }
 
-        // 始终新建一个会话作为当前会话
         let new_session = Session {
             id: Uuid::new_v4(),
             name: "New Chat".to_string(),
@@ -175,8 +177,9 @@ impl AppState {
         sessions.push_back(new_session);
         let current_session = sessions.len() - 1;
 
-        // 初始工作目录为当前目录
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+        let skill_manager = SkillManager::new()?;
 
         Ok(Self {
             config,
@@ -197,11 +200,14 @@ impl AppState {
             session_selector_selected: current_session,
             show_rollback_selector: false,
             rollback_selected: 0,
-            thinking_mode: true, // 默认开启思考模式
+            show_skill_selector: false,
+            skill_selector_selected: 0,
+            thinking_mode: true,
             think_content: String::new(),
             auto_scroll: true,
             max_scroll: 0,
             cwd,
+            skill_manager,
         })
     }
 
@@ -213,7 +219,6 @@ impl AppState {
         &mut self.sessions[self.current_session]
     }
 
-    // 添加用户消息到会话（立即显示）
     pub fn append_user_message(&mut self, input: &str) {
         let user_msg = Message::new("user", input);
         self.current_session_mut().messages.push(user_msg);
@@ -222,7 +227,6 @@ impl AppState {
         let _ = self.save_current_session();
     }
 
-    // 附加内容到当前会话的最后一条 assistant 消息（兼容性方法）
     pub fn append_stream_chunk(&mut self, chunk: String) {
         if let Some(last_msg) = self.current_session_mut().messages.last_mut() {
             if last_msg.role == "assistant" {
@@ -231,11 +235,9 @@ impl AppState {
         }
     }
 
-    // 执行工具调用，返回工具结果字符串
-    fn execute_tool(&mut self, name: &str, args: &Value) -> Result<String> {
+    async fn execute_tool(&mut self, name: &str, args: &Value) -> Result<String> {
         match name {
             "run_terminal_command" => {
-                // 处理 args 可能是字符串或对象的情况
                 let cmd = if args.is_string() {
                     let s = args.as_str().unwrap_or("");
                     let v: Value = serde_json::from_str(s).unwrap_or(Value::Null);
@@ -246,20 +248,30 @@ impl AppState {
                 if cmd.is_empty() {
                     return Ok("Error: missing command argument".to_string());
                 }
-                Ok(self.execute_terminal_command(&cmd))
+                Ok(self.execute_terminal_command(&cmd).await)
+            }
+            "list_installed_skills" => {
+                let skills = self.skill_manager.skills.clone();
+                if skills.is_empty() {
+                    Ok("No skills installed.".to_string())
+                } else {
+                    let mut result = String::from("Installed skills:\n");
+                    for skill in skills {
+                        result.push_str(&format!("- {} (v{}): {}\n", skill.schema.name, skill.schema.version, skill.schema.description));
+                    }
+                    Ok(result)
+                }
             }
             _ => Err(anyhow::anyhow!("Unknown tool: {}", name)),
         }
     }
 
-    // 执行终端命令（原有逻辑），并返回结果字符串
-    fn execute_terminal_command(&mut self, cmd: &str) -> String {
+    async fn execute_terminal_command(&mut self, cmd: &str) -> String {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
             return String::new();
         }
 
-        // 如果是 cd，持久化 cwd
         if let Some(path) = trimmed.strip_prefix("cd ") {
             let new_cwd = if path.is_empty() {
                 self.cwd.clone()
@@ -279,12 +291,12 @@ impl AppState {
             return msg;
         }
 
-        // 执行其他命令
-        let output = std::process::Command::new("sh")
+        let output = TokioCommand::new("sh")
             .arg("-c")
             .arg(cmd)
             .current_dir(&self.cwd)
-            .output();
+            .output()
+            .await;
 
         let (stdout, stderr) = match output {
             Ok(out) => (String::from_utf8_lossy(&out.stdout).to_string(),
@@ -305,104 +317,148 @@ impl AppState {
         msg
     }
 
-    // 处理用户输入（异步，执行 ReAct 循环）
-    pub async fn process_input(
-        &mut self,
-        _input: &str, // 参数未使用，避免警告
-        event_tx: &mpsc::UnboundedSender<Event>,
+    // 异步 ReAct 循环
+    pub async fn process_input_async(
+        arc_state: Arc<Mutex<AppState>>,
+        event_tx: mpsc::UnboundedSender<Event>,
     ) {
-        // 用户消息已由 app.rs 添加，这里不再添加
+        let (config, initial_messages, cwd) = {
+            let state = arc_state.lock().await;
+            let config = state.config.clone();
+            let messages = state.current_session().messages.clone();
+            let cwd = state.cwd.clone();
+            (config, messages, cwd)
+        };
 
-        // 构建发送给 API 的消息列表
-        let mut req_messages = Vec::new();
-        let system_prompt = self.config.system_prompt.clone()
+        let mut system_prompt = config.system_prompt.clone()
             .unwrap_or_else(default_system_prompt);
-        req_messages.push(Message::new("system", &system_prompt));
 
-        // 添加历史消息（包括刚添加的 user 消息）
-        for msg in &self.current_session().messages {
-            req_messages.push(msg.clone());
+        // 将当前工作目录注入 system prompt
+        system_prompt = format!("{}\n当前工作目录: {}", system_prompt, cwd.display());
+
+        let mut req_messages = vec![Message::new("system", &system_prompt)];
+
+        // 检查最近一条用户消息是否为技能指令，若是则注入技能内容
+        if let Some(last_user_msg) = initial_messages.iter().rev().find(|m| m.role == "user") {
+            let trimmed = last_user_msg.content.trim();
+            if trimmed.starts_with('/') {
+                let first_word_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+                let skill_name = &trimmed[1..first_word_end]; // 去掉前导 '/'
+                // 查找技能内容
+                let skill_content_opt = {
+                    let state = arc_state.lock().await;
+                    state.skill_manager.get_skill_content(skill_name)
+                };
+                if let Some(content) = skill_content_opt {
+                    // 将技能内容作为 system 消息插入
+                    req_messages.push(Message::new("system", &format!("[Skill: {}]\n{}", skill_name, content)));
+                }
+            }
         }
 
-        // 标题生成（异步执行）
-        let session_id = self.current_session().id;
-        if !self.current_session().title_generated {
-            let config = self.config.clone();
-            let messages_for_title = req_messages.clone();
-            let event_tx = event_tx.clone();
+        req_messages.extend(initial_messages);
+
+        // 标题生成
+        let session_id = {
+            let state = arc_state.lock().await;
+            state.current_session().id
+        };
+        let session_clone = {
+            let state = arc_state.lock().await;
+            state.current_session().clone()
+        };
+        if !session_clone.title_generated {
+            let config_clone = config.clone();
+            let msgs_for_title = req_messages.clone();
+            let event_tx_clone = event_tx.clone();
             tokio::spawn(async move {
-                match crate::api::client::generate_session_title(&config, messages_for_title).await {
+                match crate::api::client::generate_session_title(&config_clone, msgs_for_title).await {
                     Ok(title) => {
-                        let _ = event_tx.send(Event::SessionTitle(session_id, title));
+                        let _ = event_tx_clone.send(Event::SessionTitle(session_id, title));
                     }
                     Err(_) => {}
                 }
             });
         }
 
-        // ReAct 循环
-        let config = self.config.clone();
-        let max_iterations = 10; // 防止死循环
-        let mut final_content = String::new();
+        let max_iterations = 10;
+        let mut think_content = String::new();
+        let mut final_answer = String::new();
 
         for _ in 0..max_iterations {
-            match crate::api::client::chat(&config, req_messages.clone()).await {
-                Ok(result) => {
-                    // 将 assistant 回复加入消息列表
-                    let mut assistant_msg = Message::new("assistant", &result.content);
-                    if !result.tool_calls.is_empty() {
-                        assistant_msg.tool_calls = Some(result.tool_calls.clone());
-                    }
-                    req_messages.push(assistant_msg.clone());
-
-                    // 如果没有任何工具调用，任务完成
-                    if result.tool_calls.is_empty() {
-                        final_content = result.content;
-                        break;
-                    }
-
-                    // 执行每个工具调用，并将结果作为 tool 消息加入消息列表
-                    for tool_call in &result.tool_calls {
-                        // 使用嵌套的 function 字段访问名称和参数
-                        let tool_result = self.execute_tool(&tool_call.function.name, &tool_call.function.arguments);
-                        let content = tool_result.unwrap_or_else(|e| format!("Error: {}", e));
-
-                        // 注意：execute_terminal_command 内部已经将命令和输出作为 system 消息添加到了会话，
-                        // 这里不需要再次添加重复的 system 消息，只需将工具结果作为 role=tool 的消息加入 API 消息列表
-                        let tool_msg = Message {
-                            role: "tool".to_string(),
-                            content: content.clone(),
-                            tool_calls: None,
-                            tool_call_id: Some(tool_call.id.clone()),
-                        };
-                        req_messages.push(tool_msg);
-                    }
-
-                    // 继续循环，让 AI 观察结果后决定下一步
+            let chat_result = match crate::api::client::chat(&config, req_messages.clone()).await {
+                Ok(r) => r,
+                Err(e) => {
+                    let err_msg = format!("API error: {}", e);
+                    let mut state = arc_state.lock().await;
+                    state.show_error(err_msg.clone());
+                    let _ = event_tx.send(Event::ApiError(err_msg));
+                    return;
                 }
-                Err(err) => {
-                    final_content = format!("Error: {}", err);
-                    break;
-                }
+            };
+
+            let (think_part, answer_part) = extract_think_content(&chat_result.content);
+            if !think_part.is_empty() {
+                think_content = think_part;
+            }
+
+            let assistant_msg = if chat_result.tool_calls.is_empty() {
+                let content = if !answer_part.is_empty() { answer_part.clone() } else { chat_result.content.clone() };
+                final_answer = content.clone();
+                Message::new("assistant", &content)
+            } else {
+                let mut msg = Message::new("assistant", &chat_result.content);
+                msg.tool_calls = Some(chat_result.tool_calls.clone());
+                msg
+            };
+
+            {
+                let mut state = arc_state.lock().await;
+                state.think_content = think_content.clone();
+                state.current_session_mut().messages.push(assistant_msg.clone());
+                state.streaming = true;
+                state.auto_scroll = true;
+                let _ = state.save_current_session();
+            }
+            let _ = event_tx.send(Event::Tick);
+
+            req_messages.push(assistant_msg.clone());
+
+            if chat_result.tool_calls.is_empty() {
+                break;
+            }
+
+            for tool_call in &chat_result.tool_calls {
+                let tool_result = {
+                    let mut state = arc_state.lock().await;
+                    let result = state.execute_tool(&tool_call.function.name, &tool_call.function.arguments).await;
+                    result.unwrap_or_else(|e| format!("Error: {}", e))
+                };
+                let tool_msg = Message {
+                    role: "tool".to_string(),
+                    content: tool_result.clone(),
+                    tool_calls: None,
+                    tool_call_id: Some(tool_call.id.clone()),
+                };
+                req_messages.push(tool_msg);
+                let _ = event_tx.send(Event::Tick);
             }
         }
 
-        // 如果循环因达到最大次数退出但仍有 tool_calls，可能需要处理
-        if final_content.is_empty() {
-            final_content = "ReAct loop exceeded max iterations.".to_string();
+        {
+            let mut state = arc_state.lock().await;
+            state.streaming = false;
+            state.auto_scroll = true;
+            if final_answer.is_empty() {
+                if let Some(last) = state.current_session().messages.last() {
+                    if last.role == "assistant" {
+                        final_answer = last.content.clone();
+                    }
+                }
+            }
+            let _ = state.save_current_session();
         }
-
-        // 更新会话：添加最终 assistant 消息
-        let session = self.current_session_mut();
-        session.messages.push(Message::new("assistant", &final_content));
-        session.updated_at = Local::now();
-
-        // 发送事件通知 UI 更新（只发送 ApiDone）
         let _ = event_tx.send(Event::ApiDone);
-
-        self.streaming = false;
-        self.auto_scroll = true;
-        let _ = self.save_current_session();
     }
 
     pub fn finish_stream(&mut self) {
@@ -478,7 +534,6 @@ impl AppState {
         }
     }
 
-    // 回退选择器相关
     pub fn current_user_messages(&self) -> Vec<Message> {
         self.current_session().messages.iter()
             .filter(|m| m.role == "user")
@@ -518,6 +573,37 @@ impl AppState {
         let _ = self.save_current_session();
     }
 
+    // Skill selector methods
+    pub fn open_skill_selector(&mut self) {
+        self.show_skill_selector = true;
+        self.skill_selector_selected = 0;
+    }
+
+    pub fn close_skill_selector(&mut self) {
+        self.show_skill_selector = false;
+    }
+
+    pub fn toggle_skill_selector(&mut self) {
+        if self.show_skill_selector {
+            self.close_skill_selector();
+        } else {
+            self.open_skill_selector();
+        }
+    }
+
+    pub fn select_skill_by_index(&mut self, index: usize) {
+        if index < self.skill_manager.skills.len() {
+            // 显示 skill 内容作为 system 消息
+            if let Some(content) = self.skill_manager.get_skill_content(&self.skill_manager.skills[index].schema.name) {
+                let msg = Message::new("system", &format!("[Skill: {}]\n{}", self.skill_manager.skills[index].schema.name, content));
+                self.current_session_mut().messages.push(msg);
+                self.auto_scroll = true;
+                let _ = self.save_current_session();
+            }
+        }
+        self.close_skill_selector();
+    }
+
     fn save_session(&self, session: &Session) -> Result<()> {
         let path = self.session_dir.join(format!("{}.json", session.id));
         let json = serde_json::to_string_pretty(session)?;
@@ -531,7 +617,19 @@ impl AppState {
     }
 }
 
-// 默认系统提示的辅助函数（与 config.rs 中的 default_system_prompt 保持一致）
+// 提取思考内容
+fn extract_think_content(text: &str) -> (String, String) {
+    let re = regex::Regex::new(r"(?s)<think>(.*?)</think>").unwrap();
+    if let Some(caps) = re.captures(text) {
+        let think = caps.get(1).map_or("", |m| m.as_str()).trim().to_string();
+        let rest = re.replace_all(text, "").trim().to_string();
+        (think, rest)
+    } else {
+        (String::new(), text.trim().to_string())
+    }
+}
+
+// 默认系统提示
 fn default_system_prompt() -> String {
     "You are an AI assistant in a terminal TUI environment with ReAct capability. \
      You MUST output ONLY PLAIN TEXT. \
@@ -548,6 +646,10 @@ fn default_system_prompt() -> String {
      2. Act by calling the appropriate tool (e.g., create file, compile, run). \
      3. Observe the tool result. \
      4. Repeat until the task is complete. \
-     Always incorporate tool results into your final answer."
+     Always incorporate tool results into your final answer. \
+     You also have access to skills. Skills are predefined knowledge or instruction files stored in the skills directory. \
+     You can list installed skills using the list_installed_skills tool. \
+     If a user asks about something that may be covered by a skill, you should check the skill list and read the relevant skill if needed. \
+     The skill content is available to you when you call the list_installed_skills tool, which returns the names, descriptions, and versions of all installed skills."
         .to_string()
 }

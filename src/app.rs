@@ -1,9 +1,10 @@
 use anyhow::Result;
 use ratatui::Terminal;
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 
 use crate::{
+    command,
     event::{Event, EventHandler},
     state::AppState,
     ui,
@@ -22,14 +23,13 @@ impl App {
         &mut self,
         terminal: &mut Terminal<B>,
         mut events: EventHandler,
-        state: Arc<Mutex<AppState>>,
+        state_arc: Arc<Mutex<AppState>>,
     ) -> Result<()> {
         let event_sender = events.sender();
 
         loop {
-            // 先获取锁，绘制，释放锁
             {
-                let mut state = state.lock().await;
+                let mut state = state_arc.lock().await;
                 terminal.draw(|f| {
                     ui::draw(f, &mut state);
                 })?;
@@ -41,10 +41,8 @@ impl App {
                         let mut needs_redraw = false;
                         match event {
                             Event::Key(key) => {
-                                // 处理键盘（在锁内，但 Enter 特殊处理）
-                                let mut input_to_process: Option<String> = None;
                                 {
-                                    let mut state = state.lock().await;
+                                    let mut state = state_arc.lock().await;
                                     if state.show_session_selector {
                                         if key.kind == crossterm::event::KeyEventKind::Press {
                                             match key.code {
@@ -98,6 +96,32 @@ impl App {
                                                 _ => {}
                                             }
                                         }
+                                    } else if state.show_skill_selector {
+                                        if key.kind == crossterm::event::KeyEventKind::Press {
+                                            match key.code {
+                                                crossterm::event::KeyCode::Up => {
+                                                    state.skill_selector_selected = state.skill_selector_selected.saturating_sub(1);
+                                                    needs_redraw = true;
+                                                }
+                                                crossterm::event::KeyCode::Down => {
+                                                    let len = state.skill_manager.skills.len();
+                                                    if len > 0 {
+                                                        state.skill_selector_selected = (state.skill_selector_selected + 1) % len;
+                                                    }
+                                                    needs_redraw = true;
+                                                }
+                                                crossterm::event::KeyCode::Enter => {
+                                                    let idx = state.skill_selector_selected;
+                                                    state.select_skill_by_index(idx);
+                                                    needs_redraw = true;
+                                                }
+                                                crossterm::event::KeyCode::Esc => {
+                                                    state.close_skill_selector();
+                                                    needs_redraw = true;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
                                     } else {
                                         if state.input.handle_key(key) {
                                             needs_redraw = true;
@@ -118,9 +142,28 @@ impl App {
                                                 crossterm::event::KeyCode::Enter => {
                                                     let input = state.input.take();
                                                     if !input.is_empty() {
-                                                        state.append_user_message(&input);
+                                                        // 判断是否为内置指令：若是，立即执行；否则作为普通用户消息发送
+                                                        let trimmed = input.trim();
+                                                        let is_builtin = trimmed.starts_with('/') && {
+                                                            let cmd = trimmed.split_whitespace().next().unwrap_or("");
+                                                            matches!(cmd,
+                                                                "/help" | "/new" | "/clear" | "/model" | "/save" |
+                                                                "/rollback" | "/session" | "/skill"
+                                                            )
+                                                        };
+
+                                                        if is_builtin {
+                                                            command::execute(&mut state, &input);
+                                                        } else {
+                                                            // 普通用户消息（包括 /技能名 指令），作为用户消息发送
+                                                            state.append_user_message(&input);
+                                                            let state_clone = Arc::clone(&state_arc);
+                                                            let tx = event_sender.clone();
+                                                            tokio::spawn(async move {
+                                                                AppState::process_input_async(state_clone, tx).await;
+                                                            });
+                                                        }
                                                         needs_redraw = true;
-                                                        input_to_process = Some(input);
                                                     }
                                                 }
                                                 crossterm::event::KeyCode::PageUp => {
@@ -141,20 +184,10 @@ impl App {
                                             }
                                         }
                                     }
-                                } // 释放锁
-
-                                // 如果有输入需要处理，克隆 Arc 并启动后台任务
-                                if let Some(input) = input_to_process {
-                                    let state_clone = Arc::clone(&state);
-                                    let tx = event_sender.clone();
-                                    tokio::spawn(async move {
-                                        let mut state = state_clone.lock().await;
-                                        state.process_input(&input, &tx).await;
-                                    });
                                 }
                             }
                             Event::Mouse(mouse) => {
-                                let mut state = state.lock().await;
+                                let mut state = state_arc.lock().await;
                                 match mouse.kind {
                                     crossterm::event::MouseEventKind::ScrollUp => {
                                         if state.auto_scroll {
@@ -178,21 +211,19 @@ impl App {
                             Event::Tick => {
                                 needs_redraw = true;
                             }
-                            Event::ApiChunk(_) => {
-                                // 内容已直接写入会话，这里不再处理
-                            }
+                            Event::ApiChunk(_) => {}
                             Event::ApiDone => {
-                                let mut state = state.lock().await;
+                                let mut state = state_arc.lock().await;
                                 state.finish_stream();
                                 needs_redraw = true;
                             }
                             Event::ApiError(err) => {
-                                let mut state = state.lock().await;
+                                let mut state = state_arc.lock().await;
                                 state.show_error(err);
                                 needs_redraw = true;
                             }
                             Event::SessionTitle(session_id, title) => {
-                                let mut state = state.lock().await;
+                                let mut state = state_arc.lock().await;
                                 state.update_session_title(session_id, title);
                                 needs_redraw = true;
                             }
@@ -200,7 +231,7 @@ impl App {
                         }
 
                         if needs_redraw {
-                            let mut state = state.lock().await;
+                            let mut state = state_arc.lock().await;
                             terminal.draw(|f| {
                                 ui::draw(f, &mut state);
                             })?;
