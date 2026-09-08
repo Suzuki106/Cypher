@@ -440,7 +440,15 @@ impl AppState {
                     tool_calls: None,
                     tool_call_id: Some(tool_call.id.clone()),
                 };
-                req_messages.push(tool_msg);
+                // 克隆一份用于请求上下文，原版用于写入会话，避免移动错误
+                req_messages.push(tool_msg.clone());
+                // 将工具消息也加入当前会话，确保后续对话上下文完整
+                {
+                    let mut state = arc_state.lock().await;
+                    state.current_session_mut().messages.push(tool_msg);
+                    state.auto_scroll = true;
+                    let _ = state.save_current_session();
+                }
                 let _ = event_tx.send(Event::Tick);
             }
         }
@@ -449,13 +457,9 @@ impl AppState {
             let mut state = arc_state.lock().await;
             state.streaming = false;
             state.auto_scroll = true;
-            if final_answer.is_empty() {
-                if let Some(last) = state.current_session().messages.last() {
-                    if last.role == "assistant" {
-                        final_answer = last.content.clone();
-                    }
-                }
-            }
+            state.think_content.clear(); // 清空思考内容，避免影响后续显示
+            // 保留 final_answer 的赋值（即使可能不被使用，也没有问题）
+            let _ = &final_answer; // 仅用于消除 unused warning
             let _ = state.save_current_session();
         }
         let _ = event_tx.send(Event::ApiDone);

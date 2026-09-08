@@ -30,39 +30,31 @@ pub fn draw(f: &mut Frame, state: &mut AppState, area: Rect) {
         valid_commands.push(format!("/{}", skill.schema.name));
     }
 
-    // 初始样式
-    let mut command_style = Style::default().fg(Color::White); // 指令本身的样式
-    let mut command_str = String::new();
-    let mut rest_str = String::new();
-
-    if input.starts_with('!') {
+    // 根据输入构建高亮
+    let (command_str, command_style, rest_str) = if input.starts_with('!') {
         // 终端命令：绿色高亮（整个指令字符串）
-        command_style = Style::default().fg(Color::Green);
-        command_str = input.clone();
+        (input.clone(), Style::default().fg(Color::Green), String::new())
     } else if input.starts_with('/') {
         // 找到第一个空格位置（或字符串末尾）
         let first_word_end = input.find(char::is_whitespace).unwrap_or(input.len());
         let first_word = &input[..first_word_end];
         let is_valid = valid_commands.contains(&first_word.to_string());
-        
-        // 指令本身的颜色
-        command_style = if is_valid {
+        let style = if is_valid {
             Style::default().fg(Color::Cyan)
         } else {
             Style::default().fg(Color::Red)
         };
-        
-        command_str = first_word.to_string();
-        
-        // 提取指令后面的参数，参数保持普通白色样式
-        if first_word_end < input.len() {
-            rest_str = input[first_word_end..].to_string();
-        }
+        let cmd = first_word.to_string();
+        let rest = if first_word_end < input.len() {
+            input[first_word_end..].to_string()
+        } else {
+            String::new()
+        };
+        (cmd, style, rest)
     } else {
-        // 普通输入
-        command_str = input.clone();
-        command_style = Style::default().fg(Color::White);
-    }
+        // 普通输入，全白色
+        (input.clone(), Style::default().fg(Color::White), String::new())
+    };
 
     // 构建行内容：Prompt + 指令（高亮） + 参数（普通颜色）
     let mut spans = vec![
