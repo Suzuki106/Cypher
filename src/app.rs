@@ -8,6 +8,7 @@ use crate::{
     command,
     event::{Event, EventHandler},
     state::AppState,
+    state_machine::AgentState,
     ui,
 };
 
@@ -26,6 +27,21 @@ impl App {
         mut events: EventHandler,
         state_arc: Arc<Mutex<AppState>>,
     ) -> Result<()> {
+        {
+            let mut state = state_arc.lock().await;
+            terminal.draw(|f| {
+                ui::draw(f, &mut state);
+            })?;
+        }
+
+        {
+            let state_clone = state_arc.clone();
+            tokio::spawn(async move {
+                let mut state = state_clone.lock().await;
+                state.initialize().await;
+            });
+        }
+
         let event_sender = events.sender();
 
         loop {
@@ -44,14 +60,15 @@ impl App {
                             Event::Key(key) => {
                                 {
                                     let mut state = state_arc.lock().await;
-                                    let is_streaming = state.streaming;
+                                    let current_state = state.agent_state.clone();
                                     if key.kind == crossterm::event::KeyEventKind::Press {
                                         match key.code {
                                             crossterm::event::KeyCode::Char('c')
                                                 if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
                                             {
-                                                if is_streaming {
+                                                if !current_state.is_idle() && current_state != AgentState::Loading {
                                                     state.cancel_request.store(true, std::sync::atomic::Ordering::SeqCst);
+                                                    state.agent_state = AgentState::Interrupted;
                                                     state.last_ctrl_c = None;
                                                     needs_redraw = true;
                                                 } else {
@@ -68,7 +85,6 @@ impl App {
                                                 }
                                             }
                                             _ => {
-                                                // 处理输入
                                                 if state.input.handle_key(key) {
                                                     needs_redraw = true;
                                                 }
@@ -81,9 +97,7 @@ impl App {
                                                             needs_redraw = true;
                                                         }
                                                         crossterm::event::KeyCode::Enter => {
-                                                            // 如果正在处理请求，则不允许发送新消息
-                                                            if state.streaming {
-                                                                // 仅提示，不发送
+                                                            if !current_state.is_idle() && current_state != AgentState::Interrupted {
                                                                 state.status.message = "AI 正在处理，请稍候...".to_string();
                                                                 needs_redraw = true;
                                                             } else {
@@ -118,12 +132,14 @@ impl App {
                                                             }
                                                         }
                                                         crossterm::event::KeyCode::PageUp => {
-                                                            state.scroll_offset = state.scroll_offset.saturating_sub(10);
+                                                            // 限制 scroll_offset 不超出 max_scroll
+                                                            state.scroll_offset = state.scroll_offset.saturating_sub(10).min(state.max_scroll);
                                                             state.auto_scroll = false;
                                                             needs_redraw = true;
                                                         }
                                                         crossterm::event::KeyCode::PageDown => {
-                                                            state.scroll_offset = state.scroll_offset.saturating_add(10);
+                                                            // 限制 scroll_offset 不超出 max_scroll
+                                                            state.scroll_offset = (state.scroll_offset + 10).min(state.max_scroll);
                                                             state.auto_scroll = false;
                                                             needs_redraw = true;
                                                         }
@@ -173,9 +189,10 @@ impl App {
                                                 state.scroll_offset
                                             };
                                             let content_line = (actual_scroll as i32 + rel_y as i32) as u16;
-                                            let hit_block_idx = state.terminal_hit_areas.iter().find(|(title_line, _)| {
-                                                *title_line == content_line
-                                            }).map(|(_, idx)| *idx);
+                                            // 查找命中的块范围
+                                            let hit_block_idx = state.terminal_hit_areas.iter().find(|(start, end, _)| {
+                                                *start <= content_line && content_line <= *end
+                                            }).map(|(_, _, idx)| *idx);
                                             if let Some(idx) = hit_block_idx {
                                                 if let Some(block) = state.terminal_blocks.get_mut(idx) {
                                                     block.expanded = !block.expanded;
@@ -196,13 +213,16 @@ impl App {
                             Event::ApiDone => {
                                 let mut state = state_arc.lock().await;
                                 state.finish_stream();
+                                if state.agent_state == AgentState::Generating || state.agent_state == AgentState::WaitingForTool {
+                                    state.agent_state = AgentState::Idle;
+                                }
                                 state.status.message = "AI 处理完成".to_string();
                                 needs_redraw = true;
                             }
                             Event::ApiError(err) => {
                                 let mut state = state_arc.lock().await;
                                 state.show_error(err);
-                                state.finish_stream();
+                                state.agent_state = AgentState::Error;
                                 state.status.message = "AI 出错".to_string();
                                 needs_redraw = true;
                             }

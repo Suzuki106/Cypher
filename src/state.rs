@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -13,10 +14,11 @@ use serde_json::Value;
 use tokio::process::Command as TokioCommand;
 use tokio::fs;
 
+use crate::api::types::{Message, ToolCall, ToolCallFunction};
 use crate::config::Config;
-use crate::api::types::Message;
 use crate::event::Event;
 use crate::skills::SkillManager;
+use crate::state_machine::AgentState;
 
 #[derive(Debug, Clone)]
 pub struct TerminalBlock {
@@ -67,9 +69,10 @@ pub struct AppState {
     pub cwd: PathBuf,
     pub skill_manager: SkillManager,
     pub terminal_blocks: Vec<TerminalBlock>,
-    pub terminal_hit_areas: Vec<(u16, usize)>, // (渲染行号, 块索引)
+    pub terminal_hit_areas: Vec<(u16, u16, usize)>, // (起始行, 结束行, 块索引)
     pub cancel_request: Arc<AtomicBool>,
     pub last_ctrl_c: Option<Instant>,
+    pub agent_state: AgentState,
 }
 
 #[derive(Debug)]
@@ -200,7 +203,7 @@ impl AppState {
             input: InputState::new(),
             status: StatusState {
                 connected: false,
-                message: "就绪".to_string(),
+                message: "初始化中...".to_string(),
                 api_latency_ms: None,
                 last_error: None,
             },
@@ -224,7 +227,14 @@ impl AppState {
             terminal_hit_areas: Vec::new(),
             cancel_request: Arc::new(AtomicBool::new(false)),
             last_ctrl_c: None,
+            agent_state: AgentState::Loading,
         })
+    }
+
+    pub async fn initialize(&mut self) {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        self.agent_state = AgentState::Idle;
+        self.status.message = "就绪".to_string();
     }
 
     pub fn current_session(&self) -> &Session {
@@ -244,21 +254,10 @@ impl AppState {
         self.scroll_offset = 0;
     }
 
-    pub fn append_stream_chunk(&mut self, chunk: String) {
-        tracing::debug!("[STATE] Appending stream chunk: '{}'", chunk);
-        if let Some(last_msg) = self.current_session_mut().messages.last_mut() {
-            if last_msg.role == "assistant" {
-                last_msg.content.push_str(&chunk);
-            }
-        }
-    }
-
-    // 判断是否为简单的 cd 命令（无 && 或 ; 等链接符）
     fn is_simple_cd(cmd: &str) -> Option<&str> {
         let trimmed = cmd.trim();
         if let Some(rest) = trimmed.strip_prefix("cd ") {
             let rest = rest.trim();
-            // 如果剩余部分包含 shell 操作符，则不是简单 cd
             if rest.contains("&&") || rest.contains("||") || rest.contains(";") || rest.contains("|") {
                 return None;
             }
@@ -343,6 +342,7 @@ impl AppState {
 
         {
             let mut state = arc_state.lock().await;
+            state.agent_state = AgentState::Generating;
             state.streaming = true;
         }
 
@@ -406,7 +406,6 @@ impl AppState {
         }
 
         let max_iterations = 10;
-        let mut think_content = String::new();
         let mut final_answer = String::new();
         let mut current_cwd = cwd.clone();
         let mut cancelled = false;
@@ -423,11 +422,8 @@ impl AppState {
                     let err_msg = format!("API error: {}", e);
                     let mut state = arc_state.lock().await;
                     state.show_error(err_msg.clone());
+                    state.agent_state = AgentState::Error;
                     let _ = event_tx.send(Event::ApiError(err_msg));
-                    let session_to_save = state.current_session().clone();
-                    let dir = state.session_dir.clone();
-                    drop(state);
-                    let _ = Self::save_session_async(session_to_save, dir).await;
                     return;
                 }
             };
@@ -437,37 +433,38 @@ impl AppState {
                 break;
             }
 
-            let (think_part, answer_part) = extract_think_content(&chat_result.content);
-            if !think_part.is_empty() {
-                think_content = think_part;
-            }
+            let assistant_content = chat_result.content.clone();
+            let tool_calls_vec = chat_result.tool_calls.clone();
 
-            let assistant_msg = if chat_result.tool_calls.is_empty() {
-                let content = if !answer_part.is_empty() { answer_part.clone() } else { chat_result.content.clone() };
-                final_answer = content.clone();
-                Message::new("assistant", &content)
-            } else {
-                let mut msg = Message::new("assistant", &chat_result.content);
-                msg.tool_calls = Some(chat_result.tool_calls.clone());
-                msg
+            let assistant_msg = Message {
+                role: "assistant".to_string(),
+                content: assistant_content.clone(),
+                tool_calls: if tool_calls_vec.is_empty() { None } else { Some(tool_calls_vec.clone()) },
+                tool_call_id: None,
+                terminal_index: None,
             };
 
             {
                 let mut state = arc_state.lock().await;
-                state.think_content = think_content.clone();
                 state.current_session_mut().messages.push(assistant_msg.clone());
                 state.auto_scroll = true;
                 state.scroll_offset = 0;
             }
-            let _ = event_tx.send(Event::Tick);
 
-            req_messages.push(assistant_msg.clone());
+            req_messages.push(assistant_msg);
 
-            if chat_result.tool_calls.is_empty() {
+            if tool_calls_vec.is_empty() {
+                final_answer = assistant_content;
                 break;
             }
 
-            for tool_call in &chat_result.tool_calls {
+            {
+                let mut state = arc_state.lock().await;
+                state.agent_state = AgentState::WaitingForTool;
+                state.streaming = true;
+            }
+
+            for tool_call in &tool_calls_vec {
                 let tool_name = tool_call.function.name.clone();
                 let tool_args = tool_call.function.arguments.clone();
                 let tool_result_str;
@@ -482,7 +479,6 @@ impl AppState {
                         tool_args.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string()
                     };
                     let trimmed_cmd = cmd.trim();
-                    // 仅当是简单 cd 时改变目录，否则正常执行命令
                     if let Some(path) = Self::is_simple_cd(trimmed_cmd) {
                         let new_cwd = if path.is_empty() {
                             current_cwd.clone()
@@ -578,7 +574,12 @@ impl AppState {
             state.scroll_offset = 0;
             state.think_content.clear();
 
-            if !cancelled && final_answer.is_empty() {
+            if cancelled {
+                state.agent_state = AgentState::Interrupted;
+            } else if !final_answer.is_empty() {
+                state.agent_state = AgentState::Idle;
+            } else {
+                state.agent_state = AgentState::Idle;
                 let mut need_push = true;
                 if let Some(last) = state.current_session_mut().messages.last_mut() {
                     if last.role == "assistant" && last.content.is_empty() {
@@ -591,6 +592,7 @@ impl AppState {
                     state.current_session_mut().messages.push(msg);
                 }
             }
+
             let session_to_save = state.current_session().clone();
             let dir = state.session_dir.clone();
             drop(state);
@@ -618,6 +620,7 @@ impl AppState {
     pub fn show_error(&mut self, err: String) {
         self.status.last_error = Some(err);
         self.streaming = false;
+        self.agent_state = AgentState::Error;
     }
 
     pub fn tick(&mut self) {
@@ -763,17 +766,6 @@ impl AppState {
     pub fn save_current_session(&self) -> Result<()> {
         let session = self.current_session();
         self.save_session(session)
-    }
-}
-
-fn extract_think_content(text: &str) -> (String, String) {
-    let re = regex::Regex::new(r"(?s)<think>(.*?)</think>").unwrap();
-    if let Some(caps) = re.captures(text) {
-        let think = caps.get(1).map_or("", |m| m.as_str()).trim().to_string();
-        let rest = re.replace_all(text, "").trim().to_string();
-        (think, rest)
-    } else {
-        (String::new(), text.trim().to_string())
     }
 }
 

@@ -17,6 +17,7 @@ mod app;
 mod config;
 mod event;
 mod state;
+mod state_machine;
 mod command;
 mod history;
 mod utils;
@@ -96,9 +97,10 @@ fn init_logging(verbose: bool) -> Result<()> {
     let log_dir = dirs::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("agent_tui/logs");
-    fs::create_dir_all(&log_dir).ok();
+    // 确保目录存在，否则创建
+    fs::create_dir_all(&log_dir)
+        .with_context(|| format!("Failed to create log directory: {:?}", log_dir))?;
 
-    // 生成精确到秒的文件名，避免按日期轮转导致的覆盖
     let timestamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
     let file_name = format!("agent_tui-{}.log", timestamp);
     let file_appender = tracing_appender::rolling::never(&log_dir, &file_name);
