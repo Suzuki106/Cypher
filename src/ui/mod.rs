@@ -9,6 +9,7 @@ use crate::state::AppState;
 
 pub fn draw(f: &mut Frame, state: &mut AppState) {
     let full_area = f.size();
+    tracing::debug!("[UI] Drawing full area: {:?}", full_area);
     let chunks = layout::main_layout(full_area);
     let chat_area = chunks[0];
     let input_area = chunks[1];
@@ -20,6 +21,7 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
 
     // 绘制会话选择器覆盖层
     if state.show_session_selector {
+        tracing::debug!("[UI] Drawing session selector overlay");
         let area = Rect {
             x: full_area.width / 4,
             y: full_area.height / 4,
@@ -32,6 +34,7 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
 
     // 绘制回退选择器覆盖层
     if state.show_rollback_selector {
+        tracing::debug!("[UI] Drawing rollback selector overlay");
         let area = Rect {
             x: full_area.width / 4,
             y: full_area.height / 4,
@@ -44,6 +47,7 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
 
     // 绘制技能选择器覆盖层
     if state.show_skill_selector {
+        tracing::debug!("[UI] Drawing skill selector overlay");
         let area = Rect {
             x: full_area.width / 4,
             y: full_area.height / 4,

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use ratatui::Terminal;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::Mutex;
 
 use crate::{
@@ -43,144 +44,96 @@ impl App {
                             Event::Key(key) => {
                                 {
                                     let mut state = state_arc.lock().await;
-                                    if state.show_session_selector {
-                                        if key.kind == crossterm::event::KeyEventKind::Press {
-                                            match key.code {
-                                                crossterm::event::KeyCode::Up => {
-                                                    state.session_selector_selected = state.session_selector_selected.saturating_sub(1);
+                                    let is_streaming = state.streaming;
+                                    if key.kind == crossterm::event::KeyEventKind::Press {
+                                        match key.code {
+                                            crossterm::event::KeyCode::Char('c')
+                                                if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
+                                            {
+                                                if is_streaming {
+                                                    state.cancel_request.store(true, std::sync::atomic::Ordering::SeqCst);
+                                                    state.last_ctrl_c = None;
                                                     needs_redraw = true;
-                                                }
-                                                crossterm::event::KeyCode::Down => {
-                                                    let len = state.sessions.len();
-                                                    if len > 0 {
-                                                        state.session_selector_selected = (state.session_selector_selected + 1) % len;
-                                                    }
-                                                    needs_redraw = true;
-                                                }
-                                                crossterm::event::KeyCode::Enter => {
-                                                    let idx = state.session_selector_selected;
-                                                    state.select_session_by_index(idx);
-                                                    state.close_session_selector();
-                                                    needs_redraw = true;
-                                                }
-                                                crossterm::event::KeyCode::Esc => {
-                                                    state.close_session_selector();
-                                                    needs_redraw = true;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    } else if state.show_rollback_selector {
-                                        if key.kind == crossterm::event::KeyEventKind::Press {
-                                            match key.code {
-                                                crossterm::event::KeyCode::Up => {
-                                                    state.rollback_selected = state.rollback_selected.saturating_sub(1);
-                                                    needs_redraw = true;
-                                                }
-                                                crossterm::event::KeyCode::Down => {
-                                                    let len = state.current_user_messages().len();
-                                                    if len > 0 {
-                                                        state.rollback_selected = (state.rollback_selected + 1) % len;
-                                                    }
-                                                    needs_redraw = true;
-                                                }
-                                                crossterm::event::KeyCode::Enter => {
-                                                    state.perform_rollback();
-                                                    state.close_rollback_selector();
-                                                    needs_redraw = true;
-                                                }
-                                                crossterm::event::KeyCode::Esc => {
-                                                    state.close_rollback_selector();
-                                                    needs_redraw = true;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    } else if state.show_skill_selector {
-                                        if key.kind == crossterm::event::KeyEventKind::Press {
-                                            match key.code {
-                                                crossterm::event::KeyCode::Up => {
-                                                    state.skill_selector_selected = state.skill_selector_selected.saturating_sub(1);
-                                                    needs_redraw = true;
-                                                }
-                                                crossterm::event::KeyCode::Down => {
-                                                    let len = state.skill_manager.skills.len();
-                                                    if len > 0 {
-                                                        state.skill_selector_selected = (state.skill_selector_selected + 1) % len;
-                                                    }
-                                                    needs_redraw = true;
-                                                }
-                                                crossterm::event::KeyCode::Enter => {
-                                                    let idx = state.skill_selector_selected;
-                                                    state.select_skill_by_index(idx);
-                                                    needs_redraw = true;
-                                                }
-                                                crossterm::event::KeyCode::Esc => {
-                                                    state.close_skill_selector();
-                                                    needs_redraw = true;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    } else {
-                                        if state.input.handle_key(key) {
-                                            needs_redraw = true;
-                                        }
-                                        if key.kind == crossterm::event::KeyEventKind::Press {
-                                            match key.code {
-                                                crossterm::event::KeyCode::Char('c')
-                                                    if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
-                                                {
-                                                    self.should_quit = true;
-                                                }
-                                                crossterm::event::KeyCode::Char('p')
-                                                    if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
-                                                {
-                                                    state.toggle_session_selector();
-                                                    needs_redraw = true;
-                                                }
-                                                crossterm::event::KeyCode::Enter => {
-                                                    let input = state.input.take();
-                                                    if !input.is_empty() {
-                                                        // 判断是否为内置指令：若是，立即执行；否则作为普通用户消息发送
-                                                        let trimmed = input.trim();
-                                                        let is_builtin = trimmed.starts_with('/') && {
-                                                            let cmd = trimmed.split_whitespace().next().unwrap_or("");
-                                                            matches!(cmd,
-                                                                "/help" | "/new" | "/clear" | "/model" | "/save" |
-                                                                "/rollback" | "/session" | "/skill"
-                                                            )
-                                                        };
-
-                                                        if is_builtin {
-                                                            command::execute(&mut state, &input);
+                                                } else {
+                                                    let now = Instant::now();
+                                                    if let Some(last) = state.last_ctrl_c {
+                                                        if now.duration_since(last).as_millis() < 500 {
+                                                            self.should_quit = true;
                                                         } else {
-                                                            // 普通用户消息（包括 /技能名 指令），作为用户消息发送
-                                                            state.append_user_message(&input);
-                                                            let state_clone = Arc::clone(&state_arc);
-                                                            let tx = event_sender.clone();
-                                                            tokio::spawn(async move {
-                                                                AppState::process_input_async(state_clone, tx).await;
-                                                            });
+                                                            state.last_ctrl_c = Some(now);
                                                         }
-                                                        needs_redraw = true;
+                                                    } else {
+                                                        state.last_ctrl_c = Some(now);
                                                     }
                                                 }
-                                                crossterm::event::KeyCode::PageUp => {
-                                                    state.scroll_offset = state.scroll_offset.saturating_sub(10);
-                                                    state.auto_scroll = false;
+                                            }
+                                            _ => {
+                                                // 处理输入
+                                                if state.input.handle_key(key) {
                                                     needs_redraw = true;
                                                 }
-                                                crossterm::event::KeyCode::PageDown => {
-                                                    state.scroll_offset = state.scroll_offset.saturating_add(10);
-                                                    state.auto_scroll = false;
-                                                    needs_redraw = true;
+                                                if key.kind == crossterm::event::KeyEventKind::Press {
+                                                    match key.code {
+                                                        crossterm::event::KeyCode::Char('p')
+                                                            if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
+                                                        {
+                                                            state.toggle_session_selector();
+                                                            needs_redraw = true;
+                                                        }
+                                                        crossterm::event::KeyCode::Enter => {
+                                                            // 如果正在处理请求，则不允许发送新消息
+                                                            if state.streaming {
+                                                                // 仅提示，不发送
+                                                                state.status.message = "AI 正在处理，请稍候...".to_string();
+                                                                needs_redraw = true;
+                                                            } else {
+                                                                let input = state.input.take();
+                                                                if !input.is_empty() {
+                                                                    let trimmed = input.trim();
+                                                                    let is_builtin = trimmed.starts_with('/') && {
+                                                                        let cmd = trimmed.split_whitespace().next().unwrap_or("");
+                                                                        matches!(cmd,
+                                                                            "/help" | "/new" | "/clear" | "/model" | "/save" |
+                                                                            "/rollback" | "/session" | "/skill"
+                                                                        )
+                                                                    };
+
+                                                                    if is_builtin {
+                                                                        command::execute(&mut state, &input);
+                                                                    } else {
+                                                                        state.append_user_message(&input);
+                                                                        state.status.message = "AI 正在处理...".to_string();
+                                                                        drop(state);
+                                                                        
+                                                                        let state_clone = Arc::clone(&state_arc);
+                                                                        let tx = event_sender.clone();
+                                                                        tokio::spawn(async move {
+                                                                            AppState::process_input_async(state_clone, tx).await;
+                                                                        });
+                                                                        
+                                                                        let mut state = state_arc.lock().await;
+                                                                        needs_redraw = true;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        crossterm::event::KeyCode::PageUp => {
+                                                            state.scroll_offset = state.scroll_offset.saturating_sub(10);
+                                                            state.auto_scroll = false;
+                                                            needs_redraw = true;
+                                                        }
+                                                        crossterm::event::KeyCode::PageDown => {
+                                                            state.scroll_offset = state.scroll_offset.saturating_add(10);
+                                                            state.auto_scroll = false;
+                                                            needs_redraw = true;
+                                                        }
+                                                        crossterm::event::KeyCode::End => {
+                                                            state.auto_scroll = true;
+                                                            needs_redraw = true;
+                                                        }
+                                                        _ => {}
+                                                    }
                                                 }
-                                                crossterm::event::KeyCode::End => {
-                                                    state.auto_scroll = true;
-                                                    needs_redraw = true;
-                                                }
-                                                _ => {}
                                             }
                                         }
                                     }
@@ -191,19 +144,45 @@ impl App {
                                 match mouse.kind {
                                     crossterm::event::MouseEventKind::ScrollUp => {
                                         if state.auto_scroll {
-                                            state.scroll_offset = state.max_scroll;
+                                            state.scroll_offset = state.max_scroll.saturating_sub(3);
                                             state.auto_scroll = false;
+                                        } else {
+                                            state.scroll_offset = state.scroll_offset.saturating_sub(3);
                                         }
-                                        state.scroll_offset = state.scroll_offset.saturating_sub(3);
                                         needs_redraw = true;
                                     }
                                     crossterm::event::MouseEventKind::ScrollDown => {
-                                        if state.auto_scroll {
-                                            state.scroll_offset = state.max_scroll;
-                                            state.auto_scroll = false;
+                                        if !state.auto_scroll {
+                                            state.scroll_offset = (state.scroll_offset + 3).min(state.max_scroll);
+                                            needs_redraw = true;
                                         }
-                                        state.scroll_offset = state.scroll_offset.saturating_add(3);
-                                        needs_redraw = true;
+                                    }
+                                    crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                                        let size = terminal.size().unwrap_or_default();
+                                        let full_area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                                        let chunks = ui::layout::main_layout(full_area);
+                                        let chat_area = chunks[0];
+                                        let col = mouse.column;
+                                        let row = mouse.row;
+                                        if col >= chat_area.x && col < chat_area.x + chat_area.width &&
+                                           row >= chat_area.y && row < chat_area.y + chat_area.height {
+                                            let rel_y = row - chat_area.y - 1;
+                                            let actual_scroll = if state.auto_scroll {
+                                                state.max_scroll
+                                            } else {
+                                                state.scroll_offset
+                                            };
+                                            let content_line = (actual_scroll as i32 + rel_y as i32) as u16;
+                                            let hit_block_idx = state.terminal_hit_areas.iter().find(|(title_line, _)| {
+                                                *title_line == content_line
+                                            }).map(|(_, idx)| *idx);
+                                            if let Some(idx) = hit_block_idx {
+                                                if let Some(block) = state.terminal_blocks.get_mut(idx) {
+                                                    block.expanded = !block.expanded;
+                                                    needs_redraw = true;
+                                                }
+                                            }
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -211,15 +190,20 @@ impl App {
                             Event::Tick => {
                                 needs_redraw = true;
                             }
-                            Event::ApiChunk(_) => {}
+                            Event::ApiChunk(_) => {
+                                needs_redraw = true;
+                            }
                             Event::ApiDone => {
                                 let mut state = state_arc.lock().await;
                                 state.finish_stream();
+                                state.status.message = "AI 处理完成".to_string();
                                 needs_redraw = true;
                             }
                             Event::ApiError(err) => {
                                 let mut state = state_arc.lock().await;
                                 state.show_error(err);
+                                state.finish_stream();
+                                state.status.message = "AI 出错".to_string();
                                 needs_redraw = true;
                             }
                             Event::SessionTitle(session_id, title) => {

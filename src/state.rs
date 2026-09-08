@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
@@ -8,15 +10,20 @@ use uuid::Uuid;
 use serde::{Serialize, Deserialize};
 use tokio::sync::{mpsc, Mutex};
 use serde_json::Value;
-use std::sync::Arc;
+use tokio::process::Command as TokioCommand;
+use tokio::fs;
 
 use crate::config::Config;
 use crate::api::types::Message;
 use crate::event::Event;
 use crate::skills::SkillManager;
 
-use tokio::process::Command as TokioCommand;
-use tokio::fs;
+#[derive(Debug, Clone)]
+pub struct TerminalBlock {
+    pub command: String,
+    pub output: String,
+    pub expanded: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -59,6 +66,10 @@ pub struct AppState {
     pub max_scroll: u16,
     pub cwd: PathBuf,
     pub skill_manager: SkillManager,
+    pub terminal_blocks: Vec<TerminalBlock>,
+    pub terminal_hit_areas: Vec<(u16, usize)>, // (渲染行号, 块索引)
+    pub cancel_request: Arc<AtomicBool>,
+    pub last_ctrl_c: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -189,7 +200,7 @@ impl AppState {
             input: InputState::new(),
             status: StatusState {
                 connected: false,
-                message: "Disconnected".to_string(),
+                message: "就绪".to_string(),
                 api_latency_ms: None,
                 last_error: None,
             },
@@ -209,6 +220,10 @@ impl AppState {
             max_scroll: 0,
             cwd,
             skill_manager,
+            terminal_blocks: Vec::new(),
+            terminal_hit_areas: Vec::new(),
+            cancel_request: Arc::new(AtomicBool::new(false)),
+            last_ctrl_c: None,
         })
     }
 
@@ -221,19 +236,35 @@ impl AppState {
     }
 
     pub fn append_user_message(&mut self, input: &str) {
+        tracing::debug!("[STATE] Appending user message: '{}'", input);
         let user_msg = Message::new("user", input);
         self.current_session_mut().messages.push(user_msg);
         self.current_session_mut().updated_at = Local::now();
         self.auto_scroll = true;
         self.scroll_offset = 0;
-        // 不在此处保存，避免锁内IO
     }
 
     pub fn append_stream_chunk(&mut self, chunk: String) {
+        tracing::debug!("[STATE] Appending stream chunk: '{}'", chunk);
         if let Some(last_msg) = self.current_session_mut().messages.last_mut() {
             if last_msg.role == "assistant" {
                 last_msg.content.push_str(&chunk);
             }
+        }
+    }
+
+    // 判断是否为简单的 cd 命令（无 && 或 ; 等链接符）
+    fn is_simple_cd(cmd: &str) -> Option<&str> {
+        let trimmed = cmd.trim();
+        if let Some(rest) = trimmed.strip_prefix("cd ") {
+            let rest = rest.trim();
+            // 如果剩余部分包含 shell 操作符，则不是简单 cd
+            if rest.contains("&&") || rest.contains("||") || rest.contains(";") || rest.contains("|") {
+                return None;
+            }
+            Some(rest)
+        } else {
+            None
         }
     }
 
@@ -243,7 +274,7 @@ impl AppState {
             return String::new();
         }
 
-        if let Some(path) = trimmed.strip_prefix("cd ") {
+        if let Some(path) = Self::is_simple_cd(trimmed) {
             let new_cwd = if path.is_empty() {
                 self.cwd.clone()
             } else {
@@ -256,10 +287,11 @@ impl AppState {
             };
             self.cwd = new_cwd;
             let msg = format!("$ cd {}\n(当前目录: {})", path, self.cwd.display());
-            self.current_session_mut().messages.push(Message::new("system", &msg));
+            let mut message = Message::new("system", &msg);
+            message.terminal_index = None;
+            self.current_session_mut().messages.push(message);
             self.auto_scroll = true;
             self.scroll_offset = 0;
-            // 不保存
             return msg;
         }
 
@@ -282,19 +314,38 @@ impl AppState {
             stdout.trim().to_string()
         };
 
-        let msg = format!("$ {}\n{}", cmd, result);
-        self.current_session_mut().messages.push(Message::new("system", &msg));
+        let block = TerminalBlock {
+            command: cmd.to_string(),
+            output: result.clone(),
+            expanded: false,
+        };
+        self.terminal_blocks.push(block);
+        let block_idx = self.terminal_blocks.len() - 1;
+
+        let mut msg = Message::new("system", cmd);
+        msg.terminal_index = Some(block_idx);
+        self.current_session_mut().messages.push(msg);
         self.auto_scroll = true;
         self.scroll_offset = 0;
-        // 不保存
-        msg
+        result
     }
 
-    // 异步 ReAct 循环
     pub async fn process_input_async(
         arc_state: Arc<Mutex<AppState>>,
         event_tx: mpsc::UnboundedSender<Event>,
     ) {
+        tracing::debug!("[STATE] process_input_async started");
+        let cancel_request = {
+            let state = arc_state.lock().await;
+            state.cancel_request.clone()
+        };
+        cancel_request.store(false, Ordering::SeqCst);
+
+        {
+            let mut state = arc_state.lock().await;
+            state.streaming = true;
+        }
+
         let (config, initial_messages, cwd) = {
             let state = arc_state.lock().await;
             let config = state.config.clone();
@@ -306,32 +357,32 @@ impl AppState {
         let mut system_prompt = config.system_prompt.clone()
             .unwrap_or_else(default_system_prompt);
 
-        // 将当前工作目录注入 system prompt
         system_prompt = format!("{}\n当前工作目录: {}", system_prompt, cwd.display());
 
         let mut req_messages = vec![Message::new("system", &system_prompt)];
 
-        // 检查最近一条用户消息是否为技能指令，若是则注入技能内容
         if let Some(last_user_msg) = initial_messages.iter().rev().find(|m| m.role == "user") {
             let trimmed = last_user_msg.content.trim();
             if trimmed.starts_with('/') {
                 let first_word_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-                let skill_name = &trimmed[1..first_word_end]; // 去掉前导 '/'
-                // 查找技能内容
+                let skill_name = &trimmed[1..first_word_end];
                 let skill_content_opt = {
                     let state = arc_state.lock().await;
                     state.skill_manager.get_skill_content(skill_name)
                 };
                 if let Some(content) = skill_content_opt {
-                    // 将技能内容作为 system 消息插入
                     req_messages.push(Message::new("system", &format!("[Skill: {}]\n{}", skill_name, content)));
                 }
             }
         }
 
-        req_messages.extend(initial_messages);
+        let mut cleaned_messages = Vec::new();
+        for mut msg in initial_messages {
+            msg.terminal_index = None;
+            cleaned_messages.push(msg);
+        }
+        req_messages.extend(cleaned_messages);
 
-        // 标题生成
         let session_id = {
             let state = arc_state.lock().await;
             state.current_session().id
@@ -357,9 +408,15 @@ impl AppState {
         let max_iterations = 10;
         let mut think_content = String::new();
         let mut final_answer = String::new();
-        let mut current_cwd = cwd.clone(); // 可变的工作目录，供命令执行使用
+        let mut current_cwd = cwd.clone();
+        let mut cancelled = false;
 
         for _ in 0..max_iterations {
+            if cancel_request.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+
             let chat_result = match crate::api::client::chat(&config, req_messages.clone()).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -367,7 +424,6 @@ impl AppState {
                     let mut state = arc_state.lock().await;
                     state.show_error(err_msg.clone());
                     let _ = event_tx.send(Event::ApiError(err_msg));
-                    // 保存会话（异步，锁外）
                     let session_to_save = state.current_session().clone();
                     let dir = state.session_dir.clone();
                     drop(state);
@@ -375,6 +431,11 @@ impl AppState {
                     return;
                 }
             };
+
+            if cancel_request.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
 
             let (think_part, answer_part) = extract_think_content(&chat_result.content);
             if !think_part.is_empty() {
@@ -395,10 +456,8 @@ impl AppState {
                 let mut state = arc_state.lock().await;
                 state.think_content = think_content.clone();
                 state.current_session_mut().messages.push(assistant_msg.clone());
-                state.streaming = true;
                 state.auto_scroll = true;
                 state.scroll_offset = 0;
-                // 不保存，锁外统一保存
             }
             let _ = event_tx.send(Event::Tick);
 
@@ -412,11 +471,9 @@ impl AppState {
                 let tool_name = tool_call.function.name.clone();
                 let tool_args = tool_call.function.arguments.clone();
                 let tool_result_str;
+                let mut block_idx_for_msg = None;
 
-                // 在执行异步命令前，先释放锁，避免死锁
-                // 对于需要执行外部命令的工具，我们传入 current_cwd 并在锁外执行
                 if tool_name == "run_terminal_command" {
-                    // 解析命令参数
                     let cmd = if tool_args.is_string() {
                         let s = tool_args.as_str().unwrap_or("");
                         let v: Value = serde_json::from_str(s).unwrap_or(Value::Null);
@@ -424,9 +481,9 @@ impl AppState {
                     } else {
                         tool_args.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string()
                     };
-                    // 处理 cd 命令，需要修改 current_cwd，并且更新 state.cwd
                     let trimmed_cmd = cmd.trim();
-                    if let Some(path) = trimmed_cmd.strip_prefix("cd ") {
+                    // 仅当是简单 cd 时改变目录，否则正常执行命令
+                    if let Some(path) = Self::is_simple_cd(trimmed_cmd) {
                         let new_cwd = if path.is_empty() {
                             current_cwd.clone()
                         } else {
@@ -437,21 +494,19 @@ impl AppState {
                                 current_cwd.clone()
                             }
                         };
-                        // 更新局部和全局
                         current_cwd = new_cwd;
-                        // 获取锁更新 state.cwd 和会话
                         {
                             let mut state = arc_state.lock().await;
                             state.cwd = current_cwd.clone();
                             let msg = format!("$ cd {}\n(当前目录: {})", path, state.cwd.display());
-                            state.current_session_mut().messages.push(Message::new("system", &msg));
+                            let mut message = Message::new("system", &msg);
+                            message.terminal_index = None;
+                            state.current_session_mut().messages.push(message);
                             state.auto_scroll = true;
                             state.scroll_offset = 0;
-                            // 不保存
                         }
-                        tool_result_str = String::new(); // 无额外输出
+                        tool_result_str = String::new();
                     } else {
-                        // 非 cd 命令，在锁外执行
                         let output = TokioCommand::new("sh")
                             .arg("-c")
                             .arg(&cmd)
@@ -469,9 +524,18 @@ impl AppState {
                             stdout.trim().to_string()
                         };
                         tool_result_str = format!("$ {}\n{}", cmd, result);
+                        {
+                            let mut state = arc_state.lock().await;
+                            let block = TerminalBlock {
+                                command: cmd.clone(),
+                                output: result.clone(),
+                                expanded: false,
+                            };
+                            state.terminal_blocks.push(block);
+                            block_idx_for_msg = Some(state.terminal_blocks.len() - 1);
+                        }
                     }
                 } else if tool_name == "list_installed_skills" {
-                    // 读取技能列表，短暂锁
                     let skills = {
                         let state = arc_state.lock().await;
                         state.skill_manager.skills.clone()
@@ -489,27 +553,24 @@ impl AppState {
                     tool_result_str = format!("Unknown tool: {}", tool_name);
                 }
 
-                // 创建 tool 消息并加入请求上下文和会话
                 let tool_msg = Message {
                     role: "tool".to_string(),
                     content: tool_result_str.clone(),
                     tool_calls: None,
                     tool_call_id: Some(tool_call.id.clone()),
+                    terminal_index: block_idx_for_msg,
                 };
                 req_messages.push(tool_msg.clone());
-                // 更新会话（锁内，但只改内存，不保存）
                 {
                     let mut state = arc_state.lock().await;
                     state.current_session_mut().messages.push(tool_msg);
                     state.auto_scroll = true;
                     state.scroll_offset = 0;
-                    // 不保存
                 }
                 let _ = event_tx.send(Event::Tick);
             }
         }
 
-        // 循环结束，统一保存会话（在锁外异步保存）
         {
             let mut state = arc_state.lock().await;
             state.streaming = false;
@@ -517,8 +578,7 @@ impl AppState {
             state.scroll_offset = 0;
             state.think_content.clear();
 
-            // 如果最终答案为空，尝试使用最后一次 assistant 消息的内容，或生成默认回复
-            if final_answer.is_empty() {
+            if !cancelled && final_answer.is_empty() {
                 let mut need_push = true;
                 if let Some(last) = state.current_session_mut().messages.last_mut() {
                     if last.role == "assistant" && last.content.is_empty() {
@@ -531,16 +591,15 @@ impl AppState {
                     state.current_session_mut().messages.push(msg);
                 }
             }
-            // 获取需要保存的 session 和目录
             let session_to_save = state.current_session().clone();
             let dir = state.session_dir.clone();
             drop(state);
             let _ = Self::save_session_async(session_to_save, dir).await;
         }
         let _ = event_tx.send(Event::ApiDone);
+        tracing::debug!("[STATE] process_input_async completed");
     }
 
-    // 异步保存会话，避免在锁内执行IO
     async fn save_session_async(session: Session, dir: PathBuf) -> Result<()> {
         let json = serde_json::to_string_pretty(&session)?;
         let path = dir.join(format!("{}.json", session.id));
@@ -554,7 +613,6 @@ impl AppState {
         self.scroll_offset = 0;
         let now = Local::now();
         self.current_session_mut().updated_at = now;
-        // 不在此处保存，由 process_input_async 统一保存
     }
 
     pub fn show_error(&mut self, err: String) {
@@ -583,7 +641,6 @@ impl AppState {
         self.auto_scroll = true;
         self.scroll_offset = 0;
         self.max_scroll = 0;
-        // 不保存，首次创建后由下一次任务保存
     }
 
     pub fn update_session_title(&mut self, session_id: Uuid, title: String) {
@@ -591,7 +648,6 @@ impl AppState {
             self.sessions[index].name = title;
             self.sessions[index].title_generated = true;
             let session = &self.sessions[index];
-            // 异步保存
             let dir = self.session_dir.clone();
             let session_clone = session.clone();
             tokio::spawn(async move {
@@ -666,10 +722,8 @@ impl AppState {
         self.auto_scroll = true;
         self.scroll_offset = 0;
         self.max_scroll = 0;
-        // 不保存，由下一次任务统一保存
     }
 
-    // Skill selector methods
     pub fn open_skill_selector(&mut self) {
         self.show_skill_selector = true;
         self.skill_selector_selected = 0;
@@ -689,13 +743,11 @@ impl AppState {
 
     pub fn select_skill_by_index(&mut self, index: usize) {
         if index < self.skill_manager.skills.len() {
-            // 显示 skill 内容作为 system 消息
             if let Some(content) = self.skill_manager.get_skill_content(&self.skill_manager.skills[index].schema.name) {
                 let msg = Message::new("system", &format!("[Skill: {}]\n{}", self.skill_manager.skills[index].schema.name, content));
                 self.current_session_mut().messages.push(msg);
                 self.auto_scroll = true;
                 self.scroll_offset = 0;
-                // 不保存
             }
         }
         self.close_skill_selector();
@@ -714,7 +766,6 @@ impl AppState {
     }
 }
 
-// 提取思考内容
 fn extract_think_content(text: &str) -> (String, String) {
     let re = regex::Regex::new(r"(?s)<think>(.*?)</think>").unwrap();
     if let Some(caps) = re.captures(text) {
@@ -726,7 +777,6 @@ fn extract_think_content(text: &str) -> (String, String) {
     }
 }
 
-// 默认系统提示
 fn default_system_prompt() -> String {
     "You are an AI assistant in a terminal TUI environment with ReAct capability. \
      You MUST output ONLY PLAIN TEXT. \

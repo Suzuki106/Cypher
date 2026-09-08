@@ -9,6 +9,8 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_index: Option<usize>, // 新增：指向终端输出块的索引
 }
 
 impl Message {
@@ -18,6 +20,7 @@ impl Message {
             content: content.to_string(),
             tool_calls: None,
             tool_call_id: None,
+            terminal_index: None,
         }
     }
 }

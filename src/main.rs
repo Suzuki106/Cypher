@@ -84,6 +84,8 @@ async fn main() -> Result<()> {
 
 fn init_logging(verbose: bool) -> Result<()> {
     use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+    use std::fs;
+    use chrono::Local;
 
     let filter = if verbose {
         EnvFilter::new("debug")
@@ -91,12 +93,15 @@ fn init_logging(verbose: bool) -> Result<()> {
         EnvFilter::new("info")
     };
 
-    let file_appender = tracing_appender::rolling::daily(
-        dirs::config_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("agent_tui/logs"),
-        "agent_tui.log",
-    );
+    let log_dir = dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("agent_tui/logs");
+    fs::create_dir_all(&log_dir).ok();
+
+    // 生成精确到秒的文件名，避免按日期轮转导致的覆盖
+    let timestamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let file_name = format!("agent_tui-{}.log", timestamp);
+    let file_appender = tracing_appender::rolling::never(&log_dir, &file_name);
 
     tracing_subscriber::registry()
         .with(filter)
