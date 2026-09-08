@@ -224,6 +224,7 @@ impl AppState {
         self.current_session_mut().messages.push(user_msg);
         self.current_session_mut().updated_at = Local::now();
         self.auto_scroll = true;
+        self.scroll_offset = 0;
         let _ = self.save_current_session();
     }
 
@@ -232,37 +233,6 @@ impl AppState {
             if last_msg.role == "assistant" {
                 last_msg.content.push_str(&chunk);
             }
-        }
-    }
-
-    async fn execute_tool(&mut self, name: &str, args: &Value) -> Result<String> {
-        match name {
-            "run_terminal_command" => {
-                let cmd = if args.is_string() {
-                    let s = args.as_str().unwrap_or("");
-                    let v: Value = serde_json::from_str(s).unwrap_or(Value::Null);
-                    v.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string()
-                } else {
-                    args.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string()
-                };
-                if cmd.is_empty() {
-                    return Ok("Error: missing command argument".to_string());
-                }
-                Ok(self.execute_terminal_command(&cmd).await)
-            }
-            "list_installed_skills" => {
-                let skills = self.skill_manager.skills.clone();
-                if skills.is_empty() {
-                    Ok("No skills installed.".to_string())
-                } else {
-                    let mut result = String::from("Installed skills:\n");
-                    for skill in skills {
-                        result.push_str(&format!("- {} (v{}): {}\n", skill.schema.name, skill.schema.version, skill.schema.description));
-                    }
-                    Ok(result)
-                }
-            }
-            _ => Err(anyhow::anyhow!("Unknown tool: {}", name)),
         }
     }
 
@@ -287,6 +257,7 @@ impl AppState {
             let msg = format!("$ cd {}\n(当前目录: {})", path, self.cwd.display());
             self.current_session_mut().messages.push(Message::new("system", &msg));
             self.auto_scroll = true;
+            self.scroll_offset = 0;
             let _ = self.save_current_session();
             return msg;
         }
@@ -313,6 +284,7 @@ impl AppState {
         let msg = format!("$ {}\n{}", cmd, result);
         self.current_session_mut().messages.push(Message::new("system", &msg));
         self.auto_scroll = true;
+        self.scroll_offset = 0;
         let _ = self.save_current_session();
         msg
     }
@@ -384,6 +356,7 @@ impl AppState {
         let max_iterations = 10;
         let mut think_content = String::new();
         let mut final_answer = String::new();
+        let mut current_cwd = cwd.clone(); // 可变的工作目录，供命令执行使用
 
         for _ in 0..max_iterations {
             let chat_result = match crate::api::client::chat(&config, req_messages.clone()).await {
@@ -418,6 +391,7 @@ impl AppState {
                 state.current_session_mut().messages.push(assistant_msg.clone());
                 state.streaming = true;
                 state.auto_scroll = true;
+                state.scroll_offset = 0;
                 let _ = state.save_current_session();
             }
             let _ = event_tx.send(Event::Tick);
@@ -429,24 +403,100 @@ impl AppState {
             }
 
             for tool_call in &chat_result.tool_calls {
-                let tool_result = {
-                    let mut state = arc_state.lock().await;
-                    let result = state.execute_tool(&tool_call.function.name, &tool_call.function.arguments).await;
-                    result.unwrap_or_else(|e| format!("Error: {}", e))
-                };
+                let tool_name = tool_call.function.name.clone();
+                let tool_args = tool_call.function.arguments.clone();
+                let tool_result_str;
+
+                // 在执行异步命令前，先释放锁，避免死锁
+                // 对于需要执行外部命令的工具，我们传入 current_cwd 并在锁外执行
+                if tool_name == "run_terminal_command" {
+                    // 解析命令参数
+                    let cmd = if tool_args.is_string() {
+                        let s = tool_args.as_str().unwrap_or("");
+                        let v: Value = serde_json::from_str(s).unwrap_or(Value::Null);
+                        v.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string()
+                    } else {
+                        tool_args.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string()
+                    };
+                    // 处理 cd 命令，需要修改 current_cwd，并且更新 state.cwd
+                    let trimmed_cmd = cmd.trim();
+                    if let Some(path) = trimmed_cmd.strip_prefix("cd ") {
+                        let new_cwd = if path.is_empty() {
+                            current_cwd.clone()
+                        } else {
+                            let target = current_cwd.join(path);
+                            if target.is_dir() {
+                                target
+                            } else {
+                                current_cwd.clone()
+                            }
+                        };
+                        // 更新局部和全局
+                        current_cwd = new_cwd;
+                        // 获取锁更新 state.cwd 和会话
+                        {
+                            let mut state = arc_state.lock().await;
+                            state.cwd = current_cwd.clone();
+                            let msg = format!("$ cd {}\n(当前目录: {})", path, state.cwd.display());
+                            state.current_session_mut().messages.push(Message::new("system", &msg));
+                            state.auto_scroll = true;
+                            state.scroll_offset = 0;
+                            let _ = state.save_current_session();
+                        }
+                        tool_result_str = String::new(); // 无额外输出
+                    } else {
+                        // 非 cd 命令，在锁外执行
+                        let output = TokioCommand::new("sh")
+                            .arg("-c")
+                            .arg(&cmd)
+                            .current_dir(&current_cwd)
+                            .output()
+                            .await;
+                        let (stdout, stderr) = match output {
+                            Ok(out) => (String::from_utf8_lossy(&out.stdout).to_string(),
+                                        String::from_utf8_lossy(&out.stderr).to_string()),
+                            Err(e) => (String::new(), format!("Error: {}", e)),
+                        };
+                        let result = if !stderr.is_empty() {
+                            format!("{}\n{}", stderr, stdout).trim().to_string()
+                        } else {
+                            stdout.trim().to_string()
+                        };
+                        tool_result_str = format!("$ {}\n{}", cmd, result);
+                    }
+                } else if tool_name == "list_installed_skills" {
+                    // 读取技能列表，短暂锁
+                    let skills = {
+                        let state = arc_state.lock().await;
+                        state.skill_manager.skills.clone()
+                    };
+                    if skills.is_empty() {
+                        tool_result_str = "No skills installed.".to_string();
+                    } else {
+                        let mut result = String::from("Installed skills:\n");
+                        for skill in skills {
+                            result.push_str(&format!("- {} (v{}): {}\n", skill.schema.name, skill.schema.version, skill.schema.description));
+                        }
+                        tool_result_str = result;
+                    }
+                } else {
+                    tool_result_str = format!("Unknown tool: {}", tool_name);
+                }
+
+                // 创建 tool 消息并加入请求上下文和会话
                 let tool_msg = Message {
                     role: "tool".to_string(),
-                    content: tool_result.clone(),
+                    content: tool_result_str.clone(),
                     tool_calls: None,
                     tool_call_id: Some(tool_call.id.clone()),
                 };
-                // 克隆一份用于请求上下文，原版用于写入会话，避免移动错误
                 req_messages.push(tool_msg.clone());
-                // 将工具消息也加入当前会话，确保后续对话上下文完整
+                // 更新会话
                 {
                     let mut state = arc_state.lock().await;
                     state.current_session_mut().messages.push(tool_msg);
                     state.auto_scroll = true;
+                    state.scroll_offset = 0;
                     let _ = state.save_current_session();
                 }
                 let _ = event_tx.send(Event::Tick);
@@ -457,9 +507,23 @@ impl AppState {
             let mut state = arc_state.lock().await;
             state.streaming = false;
             state.auto_scroll = true;
-            state.think_content.clear(); // 清空思考内容，避免影响后续显示
-            // 保留 final_answer 的赋值（即使可能不被使用，也没有问题）
-            let _ = &final_answer; // 仅用于消除 unused warning
+            state.scroll_offset = 0;
+            state.think_content.clear();
+
+            // 如果最终答案为空，尝试使用最后一次 assistant 消息的内容，或生成默认回复
+            if final_answer.is_empty() {
+                let mut need_push = true;
+                if let Some(last) = state.current_session_mut().messages.last_mut() {
+                    if last.role == "assistant" && last.content.is_empty() {
+                        last.content = "任务完成，但没有产生文本回复。".to_string();
+                        need_push = false;
+                    }
+                }
+                if need_push {
+                    let msg = Message::new("assistant", "任务完成，但没有产生文本回复。");
+                    state.current_session_mut().messages.push(msg);
+                }
+            }
             let _ = state.save_current_session();
         }
         let _ = event_tx.send(Event::ApiDone);
@@ -467,6 +531,8 @@ impl AppState {
 
     pub fn finish_stream(&mut self) {
         self.streaming = false;
+        self.auto_scroll = true;
+        self.scroll_offset = 0;
         let now = Local::now();
         self.current_session_mut().updated_at = now;
         let _ = self.save_current_session();
@@ -496,6 +562,7 @@ impl AppState {
         self.session_selector_selected = self.current_session;
         self.think_content.clear();
         self.auto_scroll = true;
+        self.scroll_offset = 0;
         self.max_scroll = 0;
         let _ = self.save_current_session();
     }
@@ -573,6 +640,7 @@ impl AppState {
         self.current_session_mut().messages.truncate(cut_index);
         self.think_content.clear();
         self.auto_scroll = true;
+        self.scroll_offset = 0;
         self.max_scroll = 0;
         let _ = self.save_current_session();
     }
@@ -602,6 +670,7 @@ impl AppState {
                 let msg = Message::new("system", &format!("[Skill: {}]\n{}", self.skill_manager.skills[index].schema.name, content));
                 self.current_session_mut().messages.push(msg);
                 self.auto_scroll = true;
+                self.scroll_offset = 0;
                 let _ = self.save_current_session();
             }
         }

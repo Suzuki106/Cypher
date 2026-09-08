@@ -69,7 +69,7 @@ pub fn draw(f: &mut Frame, state: &mut AppState, area: Rect) {
     // 更新状态中的最大滚动偏移（供鼠标滚动使用）
     state.max_scroll = max_scroll;
 
-    // 滚动偏移：自动滚动到底部，或用户手动滚动（限制在 max_scroll 范围内）
+    // 滚动偏移：自动滚动时直接使用 max_scroll 滚到底部，手动滚动时限制在 max_scroll 范围内
     let scroll = if state.auto_scroll {
         (max_scroll, 0)
     } else {
