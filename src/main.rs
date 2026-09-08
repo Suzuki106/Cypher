@@ -96,13 +96,13 @@ fn init_logging(verbose: bool) -> Result<()> {
 
     let log_dir = dirs::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("agent_tui/logs");
+        .join("cypher/logs"); // 修改：原为 agent_tui/logs
     // 确保目录存在，否则创建
     fs::create_dir_all(&log_dir)
         .with_context(|| format!("Failed to create log directory: {:?}", log_dir))?;
 
     let timestamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let file_name = format!("agent_tui-{}.log", timestamp);
+    let file_name = format!("cypher-{}.log", timestamp); // 修改：原为 agent_tui-{}.log
     let file_appender = tracing_appender::rolling::never(&log_dir, &file_name);
 
     tracing_subscriber::registry()

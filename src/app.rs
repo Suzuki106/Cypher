@@ -58,10 +58,66 @@ impl App {
                         let mut needs_redraw = false;
                         match event {
                             Event::Key(key) => {
-                                {
-                                    let mut state = state_arc.lock().await;
-                                    let current_state = state.agent_state.clone();
-                                    if key.kind == crossterm::event::KeyEventKind::Press {
+                                let mut state = state_arc.lock().await;
+                                let current_state = state.agent_state.clone();
+                                if key.kind == crossterm::event::KeyEventKind::Press {
+                                    // 处理选择器状态（session / rollback / skill）
+                                    if state.show_session_selector || state.show_rollback_selector || state.show_skill_selector {
+                                        match key.code {
+                                            crossterm::event::KeyCode::Esc | crossterm::event::KeyCode::Char('q') => {
+                                                state.close_session_selector();
+                                                state.close_rollback_selector();
+                                                state.close_skill_selector();
+                                                needs_redraw = true;
+                                            }
+                                            crossterm::event::KeyCode::Up => {
+                                                if state.show_session_selector {
+                                                    state.session_selector_selected = state.session_selector_selected.saturating_sub(1);
+                                                } else if state.show_rollback_selector {
+                                                    state.rollback_selected = state.rollback_selected.saturating_sub(1);
+                                                } else if state.show_skill_selector {
+                                                    state.skill_selector_selected = state.skill_selector_selected.saturating_sub(1);
+                                                }
+                                                needs_redraw = true;
+                                            }
+                                            crossterm::event::KeyCode::Down => {
+                                                if state.show_session_selector {
+                                                    let len = state.sessions.len();
+                                                    if len > 0 {
+                                                        state.session_selector_selected = (state.session_selector_selected + 1).min(len - 1);
+                                                    }
+                                                } else if state.show_rollback_selector {
+                                                    let len = state.current_user_messages().len();
+                                                    if len > 0 {
+                                                        state.rollback_selected = (state.rollback_selected + 1).min(len - 1);
+                                                    }
+                                                } else if state.show_skill_selector {
+                                                    let len = state.skill_manager.skills.len();
+                                                    if len > 0 {
+                                                        state.skill_selector_selected = (state.skill_selector_selected + 1).min(len - 1);
+                                                    }
+                                                }
+                                                needs_redraw = true;
+                                            }
+                                            crossterm::event::KeyCode::Enter => {
+                                                if state.show_session_selector {
+                                                    let idx = state.session_selector_selected;
+                                                    state.select_session_by_index(idx);
+                                                    state.close_session_selector();
+                                                } else if state.show_rollback_selector {
+                                                    state.perform_rollback();
+                                                    state.close_rollback_selector();
+                                                } else if state.show_skill_selector {
+                                                    let idx = state.skill_selector_selected;
+                                                    state.select_skill_by_index(idx);
+                                                    state.close_skill_selector();
+                                                }
+                                                needs_redraw = true;
+                                            }
+                                            _ => {}
+                                        }
+                                    } else {
+                                        // 原有逻辑
                                         match key.code {
                                             crossterm::event::KeyCode::Char('c')
                                                 if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>

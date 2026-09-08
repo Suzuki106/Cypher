@@ -87,7 +87,7 @@ impl Config {
 
         let settings = config::Config::builder()
             .add_source(config::File::from(config_path))
-            .add_source(config::Environment::with_prefix("AGENT_TUI"))
+            .add_source(config::Environment::with_prefix("CYPHER")) // 修改：原为 AGENT_TUI
             .build()?;
 
         let mut config: Config = settings.try_deserialize()?;
@@ -116,6 +116,6 @@ impl Config {
 pub fn default_config_path() -> Result<PathBuf> {
     let dir = dirs::config_dir()
         .context("No config directory found")?
-        .join("agent_tui");
+        .join("cypher"); // 修改：原为 agent_tui
     Ok(dir.join("config.toml"))
 }

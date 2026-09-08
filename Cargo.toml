@@ -1,10 +1,10 @@
 [package]
-name = "agent_tui"
+name = "cypher"
 version = "0.1.0"
 edition = "2021"
 description = "A highly complex terminal user interface for AI agents"
 license = "MIT"
-repository = "https://example.com/agent_tui"
+repository = "https://example.com/cypher"
 readme = "README.md"
 keywords = ["tui", "agent", "ratatui", "tokio", "async"]
 categories = ["command-line-utilities", "asynchronous"]

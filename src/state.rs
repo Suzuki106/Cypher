@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -14,7 +13,7 @@ use serde_json::Value;
 use tokio::process::Command as TokioCommand;
 use tokio::fs;
 
-use crate::api::types::{Message, ToolCall, ToolCallFunction};
+use crate::api::types::Message;
 use crate::config::Config;
 use crate::event::Event;
 use crate::skills::SkillManager;
@@ -162,7 +161,7 @@ impl AppState {
     pub fn new(config: Config) -> Result<Self> {
         let session_dir = dirs::config_dir()
             .context("No config directory found")?
-            .join("agent_tui")
+            .join("cypher")
             .join("sessions");
         std::fs::create_dir_all(&session_dir)?;
 

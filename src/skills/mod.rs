@@ -15,7 +15,7 @@ impl SkillManager {
     pub fn new() -> Result<Self> {
         let skills_dir = dirs::config_dir()
             .context("No config directory found")?
-            .join("agent_tui")
+            .join("cypher") // 修改：原为 agent_tui
             .join("skills");
         fs::create_dir_all(&skills_dir)?;
         let mut manager = Self {
