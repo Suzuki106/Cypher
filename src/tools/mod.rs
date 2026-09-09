@@ -1,5 +1,6 @@
 pub mod terminal;
 pub mod skills;
+pub mod web_search;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,5 +34,6 @@ pub fn default_tools() -> Vec<Tool> {
     vec![
         terminal::terminal_tool(),
         skills::list_skills_tool(),
+        web_search::web_search_tool(),
     ]
 }

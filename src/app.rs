@@ -61,7 +61,6 @@ impl App {
                                 let mut state = state_arc.lock().await;
                                 let current_state = state.agent_state.clone();
                                 if key.kind == crossterm::event::KeyEventKind::Press {
-                                    // 处理选择器状态（session / rollback / skill）
                                     if state.show_session_selector || state.show_rollback_selector || state.show_skill_selector {
                                         match key.code {
                                             crossterm::event::KeyCode::Esc | crossterm::event::KeyCode::Char('q') => {
@@ -117,7 +116,6 @@ impl App {
                                             _ => {}
                                         }
                                     } else {
-                                        // 原有逻辑
                                         match key.code {
                                             crossterm::event::KeyCode::Char('c')
                                                 if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
@@ -154,13 +152,12 @@ impl App {
                                                                 let input = state.input.take();
                                                                 if !input.is_empty() {
                                                                     let trimmed = input.trim();
-                                                                    // 处理本地终端命令（以 ! 开头）
                                                                     if trimmed.starts_with('!') {
                                                                         let cmd = trimmed[1..].trim().to_string();
                                                                         if !cmd.is_empty() {
-                                                                            // 本地执行命令（会将其作为 system 消息追加到会话）
                                                                             state.execute_terminal_command(&cmd).await;
                                                                         }
+                                                                        // 输入已取走，需要刷新界面
                                                                         needs_redraw = true;
                                                                     } else {
                                                                         let is_builtin = trimmed.starts_with('/') && {
@@ -173,6 +170,8 @@ impl App {
 
                                                                         if is_builtin {
                                                                             command::execute(&mut state, &input);
+                                                                            // 界面需要更新
+                                                                            needs_redraw = true;
                                                                         } else {
                                                                             state.append_user_message(&input);
                                                                             state.status.message = "AI 正在处理...".to_string();
@@ -184,21 +183,23 @@ impl App {
                                                                                 AppState::process_input_async(state_clone, tx).await;
                                                                             });
 
-                                                                            let mut state = state_arc.lock().await;
+                                                                            // 重新锁定仅用于保持逻辑完整性，实际无需使用
+                                                                            let _state = state_arc.lock().await;
                                                                             needs_redraw = true;
                                                                         }
                                                                     }
+                                                                } else {
+                                                                    // 输入为空，但已经调用 take() 清空，仍需刷新输入框
+                                                                    needs_redraw = true;
                                                                 }
                                                             }
                                                         }
                                                         crossterm::event::KeyCode::PageUp => {
-                                                            // 限制 scroll_offset 不超出 max_scroll
                                                             state.scroll_offset = state.scroll_offset.saturating_sub(10).min(state.max_scroll);
                                                             state.auto_scroll = false;
                                                             needs_redraw = true;
                                                         }
                                                         crossterm::event::KeyCode::PageDown => {
-                                                            // 限制 scroll_offset 不超出 max_scroll
                                                             state.scroll_offset = (state.scroll_offset + 10).min(state.max_scroll);
                                                             state.auto_scroll = false;
                                                             needs_redraw = true;
@@ -249,7 +250,6 @@ impl App {
                                                 state.scroll_offset
                                             };
                                             let content_line = (actual_scroll as i32 + rel_y as i32) as u16;
-                                            // 查找命中的块范围
                                             let hit_block_idx = state.terminal_hit_areas.iter().find(|(start, end, _)| {
                                                 *start <= content_line && content_line <= *end
                                             }).map(|(_, _, idx)| *idx);

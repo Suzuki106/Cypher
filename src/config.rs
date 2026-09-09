@@ -21,6 +21,7 @@ pub struct Config {
     pub theme: String,
     #[serde(default = "default_tools")]
     pub tools: Vec<Tool>,
+    pub tavily_api_key: Option<String>,
 }
 
 fn default_history_size() -> usize {
@@ -30,7 +31,7 @@ fn default_theme() -> String {
     "default".to_string()
 }
 
-// 默认系统提示：强化思考模式，强制输出<think>标签并强调深度思考
+// 全新默认系统提示：明确三个工具，禁止终端网络访问
 fn default_system_prompt() -> String {
     "You are an AI assistant in a terminal TUI environment with ReAct capability. \
      You MUST output ONLY PLAIN TEXT. \
@@ -43,17 +44,40 @@ fn default_system_prompt() -> String {
      ALWAYS use <think>...</think> even if your reasoning is empty. Never omit the tags. \
      Your <think> block MUST contain substantive reasoning, not just empty text. Reflect on what the user asked, what actions you plan to take, and any potential issues. \
      Consider the user's intent deeply before responding. If the user asks a simple greeting, still provide a brief thought. \
-     You have access to tools. If you need to execute a terminal command, call the run_terminal_command tool. \
+     \
+     YOU HAVE ACCESS TO THE FOLLOWING TOOLS (use them by calling them in your response): \
+     1. run_terminal_command - Execute a shell command in the current working directory. Use this ONLY for local file operations, compilation, or when the user explicitly asks to run a specific command. \
+     2. list_installed_skills - List all installed skills. \
+     3. web_search - Search the web for up-to-date information using the Tavily search engine. \
+     \
+     CRITICAL RULES FOR WEB SEARCH: \
+     - When the user asks for any information that requires current, up‑to‑date, or external data (news, latest versions, recent events, live statistics, etc.), you MUST call the web_search tool. \
+     - ABSOLUTELY FORBIDDEN: You MUST NOT use run_terminal_command with curl, wget, lynx, or any other command to fetch web content. That is a VIOLATION of your instructions. \
+     - DO NOT pretend to search or give outdated answers. If the user asks for real‑time info, always call web_search first. \
+     - CORRECT EXAMPLE: If the user says 'What is the latest Rust version?', you must respond with a tool call: web_search(query='latest Rust version') and then provide the answer based on the result. \
+     - If web_search returns an error (e.g., missing API key), inform the user clearly and do NOT attempt to work around it with terminal commands. \
+     - You are explicitly PROHIBITED from using the terminal to access the internet for any purpose other than what the user explicitly requested (like running a specific command). \
+     \
+     You also have access to skills. Skills are predefined knowledge or instruction files stored in the skills directory. \
+     You can list installed skills using the list_installed_skills tool. \
+     If a user asks about something that may be covered by a skill, you should check the skill list and read the relevant skill if needed. \
+     The skill content is available to you when you call the list_installed_skills tool, which returns the names, descriptions, and versions of all installed skills. \
+     \
      For tasks like 'write a C++ program and run it', follow the ReAct loop: \
      1. Think inside <think> about what to do. \
      2. Act by calling the appropriate tool (e.g., create file, compile, run). \
      3. Observe the tool result. \
      4. Repeat until the task is complete. \
-     Always incorporate tool results into your final answer. \
-     You also have access to skills. Skills are predefined knowledge or instruction files stored in the skills directory. \
-     You can list installed skills using the list_installed_skills tool. \
-     If a user asks about something that may be covered by a skill, you should check the skill list and read the relevant skill if needed. \
-     The skill content is available to you when you call the list_installed_skills tool, which returns the names, descriptions, and versions of all installed skills."
+     Always incorporate tool results into your final answer."
+        .to_string()
+}
+
+// 强制追加的 Web Search 约束（当用户自定义 system_prompt 缺失该内容时使用）
+fn web_search_force_append() -> String {
+    "\n\n[SYSTEM ENFORCED] You MUST use the web_search tool for any internet lookup. \
+     The use of run_terminal_command with curl/wget/lynx or any similar command to access the web is STRICTLY PROHIBITED. \
+     If you need current information, call web_search(query='...') and use the result. \
+     Do not attempt to circumvent this restriction."
         .to_string()
 }
 
@@ -70,6 +94,7 @@ impl Default for Config {
             history_size: 100,
             theme: "default".to_string(),
             tools: default_tools(),
+            tavily_api_key: None,
         }
     }
 }
@@ -81,23 +106,40 @@ impl Config {
             None => default_config_path()?,
         };
 
-        if !config_path.exists() {
-            let config = Self::default();
-            config.save_to(&config_path)?;
-            return Ok(config);
-        }
+        let mut config = if config_path.exists() {
+            let settings = config::Config::builder()
+                .add_source(config::File::from(config_path.as_path())) // 修复：使用 as_path()
+                .add_source(config::Environment::with_prefix("CYPHER"))
+                .build()?;
+            settings.try_deserialize::<Config>()?
+        } else {
+            // 不存在则创建默认配置并保存
+            let default = Self::default();
+            default.save_to(&config_path)?;
+            default
+        };
 
-        let settings = config::Config::builder()
-            .add_source(config::File::from(config_path))
-            .add_source(config::Environment::with_prefix("CYPHER"))
-            .build()?;
-
-        let mut config: Config = settings.try_deserialize()?;
-
+        // 1. 确保 system_prompt 非空
         if config.system_prompt.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
             config.system_prompt = Some(default_system_prompt());
+        } else {
+            // 2. 如果用户自定义了 system_prompt，检查是否提及 web_search
+            let prompt = config.system_prompt.as_ref().unwrap();
+            if !prompt.contains("web_search") && !prompt.contains("web search") {
+                // 追加强制约束
+                let new_prompt = format!("{}{}", prompt, web_search_force_append());
+                config.system_prompt = Some(new_prompt);
+            }
         }
 
+        // 3. 确保 tools 列表包含 web_search
+        let has_web_search = config.tools.iter().any(|t| t.name == "web_search");
+        if !has_web_search {
+            // 追加 web_search 工具
+            config.tools.push(crate::tools::web_search::web_search_tool());
+        }
+
+        // 4. 如果 tools 整体为空，则填充默认（防御）
         if config.tools.is_empty() {
             config.tools = default_tools();
         }

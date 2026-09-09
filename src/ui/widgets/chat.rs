@@ -21,14 +21,20 @@ pub fn draw(f: &mut Frame, state: &mut AppState, area: Rect) {
         if msg.role == "tool" {
             if let Some(block_idx) = msg.terminal_index {
                 if let Some(block) = state.terminal_blocks.get(block_idx) {
-                    let title = format!("$ {} ", block.command);
+                    // 判断是终端命令还是 web 搜索
+                    let (prefix, color) = if block.command.starts_with("web_search:") {
+                        ("🔍 ", Color::Blue)
+                    } else {
+                        ("$ ", Color::Green)
+                    };
+                    let title = format!("{}{} ", prefix, block.command);
 
                     if !block.output.trim().is_empty() {
                         let start_line = render_line_counter;
                         let suffix = if block.expanded { " [收起]" } else { " [展开]" };
                         lines.push(Line::from(vec![
                             Span::styled("▶ ", Style::default().fg(Color::Cyan)),
-                            Span::styled(title, Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                            Span::styled(title, Style::default().fg(color).add_modifier(Modifier::BOLD)),
                             Span::styled(suffix, Style::default().fg(Color::DarkGray)),
                         ]));
                         render_line_counter += line_render_height(&lines[lines.len()-1], inner_width);
@@ -50,7 +56,7 @@ pub fn draw(f: &mut Frame, state: &mut AppState, area: Rect) {
                     } else {
                         lines.push(Line::from(vec![
                             Span::styled("▶ ", Style::default().fg(Color::Cyan)),
-                            Span::styled(title, Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                            Span::styled(title, Style::default().fg(color).add_modifier(Modifier::BOLD)),
                         ]));
                         render_line_counter += line_render_height(&lines[lines.len()-1], inner_width);
                         lines.push(Line::from(""));

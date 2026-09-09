@@ -266,7 +266,6 @@ impl AppState {
         }
     }
 
-    // 修改：将 execute_terminal_command 改为 pub，并将普通命令的消息设为 tool 角色以便 UI 显示输出
     pub async fn execute_terminal_command(&mut self, cmd: &str) -> String {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
@@ -321,7 +320,6 @@ impl AppState {
         self.terminal_blocks.push(block);
         let block_idx = self.terminal_blocks.len() - 1;
 
-        // 修改：将消息角色从 "system" 改为 "tool"，并设置 terminal_index 指向 block
         let mut msg = Message::new("tool", cmd);
         msg.terminal_index = Some(block_idx);
         self.current_session_mut().messages.push(msg);
@@ -439,7 +437,6 @@ impl AppState {
             let assistant_content = chat_result.content.clone();
             let tool_calls_vec = chat_result.tool_calls.clone();
 
-            // 更新 token 用量
             {
                 let mut state = arc_state.lock().await;
                 let usage = chat_result.usage.clone();
@@ -562,6 +559,73 @@ impl AppState {
                         }
                         tool_result_str = result;
                     }
+                } else if tool_name == "web_search" {
+                    let query = if tool_args.is_string() {
+                        let s = tool_args.as_str().unwrap_or("");
+                        let v: Value = serde_json::from_str(s).unwrap_or(Value::Null);
+                        v.get("query").and_then(|q| q.as_str()).unwrap_or("").to_string()
+                    } else {
+                        tool_args.get("query").and_then(|q| q.as_str()).unwrap_or("").to_string()
+                    };
+                    let api_key = {
+                        let state = arc_state.lock().await;
+                        state.config.tavily_api_key.clone()
+                    };
+                    let result_str = if let Some(key) = api_key {
+                        let client = reqwest::Client::new();
+                        let response = client.post("https://api.tavily.com/search")
+                            .bearer_auth(key)
+                            .json(&serde_json::json!({
+                                "query": query,
+                                "search_depth": "basic"
+                            }))
+                            .send()
+                            .await;
+                        match response {
+                            Ok(resp) => {
+                                if resp.status().is_success() {
+                                    let data: Value = resp.json().await.unwrap_or(Value::Null);
+                                    let results = data.get("results")
+                                        .and_then(|r| r.as_array())
+                                        .map(|arr| arr.as_slice())
+                                        .unwrap_or(&[]);
+                                    let mut result_str = String::new();
+                                    for (i, item) in results.iter().enumerate() {
+                                        let title = item.get("title").and_then(|t| t.as_str()).unwrap_or("No title");
+                                        let url = item.get("url").and_then(|u| u.as_str()).unwrap_or("");
+                                        let content = item.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                                        result_str.push_str(&format!("{}. {}: {}\n   URL: {}\n   Content: {}\n", i+1, title, content, url, content));
+                                    }
+                                    if result_str.is_empty() {
+                                        result_str = "No results found.".to_string();
+                                    }
+                                    result_str
+                                } else {
+                                    let status = resp.status();
+                                    let text = resp.text().await.unwrap_or_default();
+                                    format!("Tavily API error {}: {}", status, text)
+                                }
+                            }
+                            Err(e) => {
+                                format!("Failed to call Tavily API: {}", e)
+                            }
+                        }
+                    } else {
+                        "Error: Tavily API key not configured. Set CYPHER_TAVILY_API_KEY environment variable or in config.".to_string()
+                    };
+                    // 创建搜索块
+                    {
+                        let mut state = arc_state.lock().await;
+                        let block = TerminalBlock {
+                            command: format!("web_search: {}", query),
+                            output: result_str.clone(),
+                            expanded: false,
+                        };
+                        state.terminal_blocks.push(block);
+                        block_idx_for_msg = Some(state.terminal_blocks.len() - 1);
+                        let _ = event_tx.send(Event::Tick);
+                    }
+                    tool_result_str = result_str;
                 } else {
                     tool_result_str = format!("Unknown tool: {}", tool_name);
                 }
