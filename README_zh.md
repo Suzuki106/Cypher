@@ -58,3 +58,21 @@ timeout_secs = 120
 
 ```bash
 cargo install --path .
+
+### Web 搜索(Tavily API)
+
+Cypher 的 `web_search` 工具使用 [Tavily](https://tavily.com) 搜索 API。启用方式有两种:
+
+1. 在配置文件中设置:
+
+   ```toml
+   tavily_api_key = "tvly-xxxx"
+   ```
+
+2. 设置环境变量(优先级最高,也支持 `.env` 文件):
+
+   ```bash
+   CYPHER_TAVILY_API_KEY=tvly-xxxx
+   ```
+
+可在 https://app.tavily.com 免费申请 API key。未配置 key 时,`web_search` 工具会返回错误并提示你进行配置。

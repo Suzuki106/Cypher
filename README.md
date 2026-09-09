@@ -64,3 +64,23 @@ leave `api_key` empty or use any placeholder. Run
 
 ```bash
 cargo install --path .
+
+### Web Search (Tavily API)
+
+Cypher's `web_search` tool uses the [Tavily](https://tavily.com) search API. To enable
+it, set your Tavily API key in one of two ways:
+
+1. Config file:
+
+   ```toml
+   tavily_api_key = "tvly-xxxx"
+   ```
+
+2. Environment variable (highest priority, also works via `.env`):
+
+   ```bash
+   CYPHER_TAVILY_API_KEY=tvly-xxxx
+   ```
+
+Get a free API key at https://app.tavily.com. Without a key, the `web_search` tool
+returns an error telling you to configure it.
