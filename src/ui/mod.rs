@@ -1,3 +1,4 @@
+pub mod frame;
 pub mod layout;
 pub mod theme;
 pub mod widgets;
@@ -56,5 +57,18 @@ pub fn draw(f: &mut Frame, state: &mut AppState) {
         };
         f.render_widget(Clear, area);
         widgets::skill_selector::draw(f, state, area);
+    }
+
+    // 绘制 MCP 选择器覆盖层
+    if state.show_mcp_selector {
+        tracing::debug!("[UI] Drawing MCP selector overlay");
+        let area = Rect {
+            x: full_area.width / 4,
+            y: full_area.height / 4,
+            width: full_area.width / 2,
+            height: full_area.height / 2,
+        };
+        f.render_widget(Clear, area);
+        widgets::mcp_selector::draw(f, state, area);
     }
 }

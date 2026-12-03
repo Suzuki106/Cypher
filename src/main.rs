@@ -25,6 +25,7 @@ mod api;
 mod ui;
 mod tools;
 mod skills;
+mod mcp;
 
 use crate::app::App;
 use crate::config::Config;
@@ -64,7 +65,7 @@ async fn main() -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let events = EventHandler::new(100); // 100ms tick 提升流畅度
+    let events = EventHandler::new(100);
     let state = Arc::new(Mutex::new(AppState::new(config)?));
 
     let res = App::new().run(&mut terminal, events, state).await;
@@ -96,13 +97,12 @@ fn init_logging(verbose: bool) -> Result<()> {
 
     let log_dir = dirs::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("cypher/logs"); // 修改：原为 agent_tui/logs
-    // 确保目录存在，否则创建
+        .join("cypher/logs");
     fs::create_dir_all(&log_dir)
         .with_context(|| format!("Failed to create log directory: {:?}", log_dir))?;
 
     let timestamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let file_name = format!("cypher-{}.log", timestamp); // 修改：原为 agent_tui-{}.log
+    let file_name = format!("cypher-{}.log", timestamp);
     let file_appender = tracing_appender::rolling::never(&log_dir, &file_name);
 
     tracing_subscriber::registry()

@@ -10,15 +10,21 @@ use crate::{
     state::AppState,
     state_machine::AgentState,
     ui,
+    ui::frame::FrameGate,
+    api::types::Message,
 };
 
 pub struct App {
     should_quit: bool,
+    gate: FrameGate,
 }
 
 impl App {
     pub fn new() -> Self {
-        Self { should_quit: false }
+        Self {
+            should_quit: false,
+            gate: FrameGate::default(),
+        }
     }
 
     pub async fn run<B: ratatui::backend::Backend>(
@@ -27,13 +33,6 @@ impl App {
         mut events: EventHandler,
         state_arc: Arc<Mutex<AppState>>,
     ) -> Result<()> {
-        {
-            let mut state = state_arc.lock().await;
-            terminal.draw(|f| {
-                ui::draw(f, &mut state);
-            })?;
-        }
-
         {
             let state_clone = state_arc.clone();
             tokio::spawn(async move {
@@ -45,29 +44,23 @@ impl App {
         let event_sender = events.sender();
 
         loop {
-            {
-                let mut state = state_arc.lock().await;
-                terminal.draw(|f| {
-                    ui::draw(f, &mut state);
-                })?;
-            }
+            self.draw_if_changed(terminal, &state_arc).await?;
 
             tokio::select! {
                 maybe_event = events.next() => {
                     if let Some(event) = maybe_event {
-                        let mut needs_redraw = false;
                         match event {
                             Event::Key(key) => {
                                 let mut state = state_arc.lock().await;
                                 let current_state = state.agent_state.clone();
                                 if key.kind == crossterm::event::KeyEventKind::Press {
-                                    if state.show_session_selector || state.show_rollback_selector || state.show_skill_selector {
+                                    if state.show_session_selector || state.show_rollback_selector || state.show_skill_selector || state.show_mcp_selector {
                                         match key.code {
                                             crossterm::event::KeyCode::Esc | crossterm::event::KeyCode::Char('q') => {
                                                 state.close_session_selector();
                                                 state.close_rollback_selector();
                                                 state.close_skill_selector();
-                                                needs_redraw = true;
+                                                state.close_mcp_selector();
                                             }
                                             crossterm::event::KeyCode::Up => {
                                                 if state.show_session_selector {
@@ -76,8 +69,9 @@ impl App {
                                                     state.rollback_selected = state.rollback_selected.saturating_sub(1);
                                                 } else if state.show_skill_selector {
                                                     state.skill_selector_selected = state.skill_selector_selected.saturating_sub(1);
+                                                } else if state.show_mcp_selector {
+                                                    state.mcp_selector_selected = state.mcp_selector_selected.saturating_sub(1);
                                                 }
-                                                needs_redraw = true;
                                             }
                                             crossterm::event::KeyCode::Down => {
                                                 if state.show_session_selector {
@@ -95,8 +89,12 @@ impl App {
                                                     if len > 0 {
                                                         state.skill_selector_selected = (state.skill_selector_selected + 1).min(len - 1);
                                                     }
+                                                } else if state.show_mcp_selector {
+                                                    let len = state.mcp_manager.mcps.len();
+                                                    if len > 0 {
+                                                        state.mcp_selector_selected = (state.mcp_selector_selected + 1).min(len - 1);
+                                                    }
                                                 }
-                                                needs_redraw = true;
                                             }
                                             crossterm::event::KeyCode::Enter => {
                                                 if state.show_session_selector {
@@ -110,8 +108,16 @@ impl App {
                                                     let idx = state.skill_selector_selected;
                                                     state.select_skill_by_index(idx);
                                                     state.close_skill_selector();
+                                                } else if state.show_mcp_selector {
+                                                    let idx = state.mcp_selector_selected;
+                                                    if idx < state.mcp_manager.mcps.len() {
+                                                        let name = state.mcp_manager.mcps[idx].schema.name.clone();
+                                                        state.select_mcp_by_index(idx);
+                                                        let tx = event_sender.clone();
+                                                        let _ = tx.send(Event::StartMcp(name));
+                                                    }
+                                                    state.close_mcp_selector();
                                                 }
-                                                needs_redraw = true;
                                             }
                                             _ => {}
                                         }
@@ -124,7 +130,6 @@ impl App {
                                                     state.cancel_request.store(true, std::sync::atomic::Ordering::SeqCst);
                                                     state.agent_state = AgentState::Interrupted;
                                                     state.last_ctrl_c = None;
-                                                    needs_redraw = true;
                                                 } else {
                                                     let now = Instant::now();
                                                     if let Some(last) = state.last_ctrl_c {
@@ -139,15 +144,12 @@ impl App {
                                                 }
                                             }
                                             _ => {
-                                                if state.input.handle_key(key) {
-                                                    needs_redraw = true;
-                                                }
+                                                state.input.handle_key(key);
                                                 if key.kind == crossterm::event::KeyEventKind::Press {
                                                     match key.code {
                                                         crossterm::event::KeyCode::Enter => {
                                                             if !current_state.is_idle() && current_state != AgentState::Interrupted {
                                                                 state.status.message = "AI 正在处理，请稍候...".to_string();
-                                                                needs_redraw = true;
                                                             } else {
                                                                 let input = state.input.take();
                                                                 if !input.is_empty() {
@@ -157,21 +159,17 @@ impl App {
                                                                         if !cmd.is_empty() {
                                                                             state.execute_terminal_command(&cmd).await;
                                                                         }
-                                                                        // 输入已取走，需要刷新界面
-                                                                        needs_redraw = true;
                                                                     } else {
                                                                         let is_builtin = trimmed.starts_with('/') && {
                                                                             let cmd = trimmed.split_whitespace().next().unwrap_or("");
                                                                             matches!(cmd,
                                                                                 "/help" | "/new" | "/clear" | "/model" | "/save" |
-                                                                                "/rollback" | "/session" | "/skill"
+                                                                                "/rollback" | "/session" | "/skill" | "/mcp"
                                                                             )
                                                                         };
 
                                                                         if is_builtin {
                                                                             command::execute(&mut state, &input);
-                                                                            // 界面需要更新
-                                                                            needs_redraw = true;
                                                                         } else {
                                                                             state.append_user_message(&input);
                                                                             state.status.message = "AI 正在处理...".to_string();
@@ -182,31 +180,21 @@ impl App {
                                                                             tokio::spawn(async move {
                                                                                 AppState::process_input_async(state_clone, tx).await;
                                                                             });
-
-                                                                            // 重新锁定仅用于保持逻辑完整性，实际无需使用
-                                                                            let _state = state_arc.lock().await;
-                                                                            needs_redraw = true;
                                                                         }
                                                                     }
-                                                                } else {
-                                                                    // 输入为空，但已经调用 take() 清空，仍需刷新输入框
-                                                                    needs_redraw = true;
                                                                 }
                                                             }
                                                         }
                                                         crossterm::event::KeyCode::PageUp => {
                                                             state.scroll_offset = state.scroll_offset.saturating_sub(10).min(state.max_scroll);
                                                             state.auto_scroll = false;
-                                                            needs_redraw = true;
                                                         }
                                                         crossterm::event::KeyCode::PageDown => {
                                                             state.scroll_offset = (state.scroll_offset + 10).min(state.max_scroll);
                                                             state.auto_scroll = false;
-                                                            needs_redraw = true;
                                                         }
                                                         crossterm::event::KeyCode::End => {
                                                             state.auto_scroll = true;
-                                                            needs_redraw = true;
                                                         }
                                                         _ => {}
                                                     }
@@ -226,12 +214,10 @@ impl App {
                                         } else {
                                             state.scroll_offset = state.scroll_offset.saturating_sub(3);
                                         }
-                                        needs_redraw = true;
                                     }
                                     crossterm::event::MouseEventKind::ScrollDown => {
                                         if !state.auto_scroll {
                                             state.scroll_offset = (state.scroll_offset + 3).min(state.max_scroll);
-                                            needs_redraw = true;
                                         }
                                     }
                                     crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
@@ -256,7 +242,6 @@ impl App {
                                             if let Some(idx) = hit_block_idx {
                                                 if let Some(block) = state.terminal_blocks.get_mut(idx) {
                                                     block.expanded = !block.expanded;
-                                                    needs_redraw = true;
                                                 }
                                             }
                                         }
@@ -264,12 +249,10 @@ impl App {
                                     _ => {}
                                 }
                             }
-                            Event::Tick => {
-                                needs_redraw = true;
-                            }
-                            Event::ApiChunk(_) => {
-                                needs_redraw = true;
-                            }
+                            // 定时器只是把循环唤醒,让门控重新比对签名;画面没变就什么都不做。
+                            // 它同时兜住那些改了状态却不发事件的路径(例如 initialize)。
+                            Event::Tick => {}
+                            Event::ApiChunk(_) => {}
                             Event::ApiDone => {
                                 let mut state = state_arc.lock().await;
                                 state.finish_stream();
@@ -277,28 +260,38 @@ impl App {
                                     state.agent_state = AgentState::Idle;
                                 }
                                 state.status.message = "AI 处理完成".to_string();
-                                needs_redraw = true;
                             }
                             Event::ApiError(err) => {
                                 let mut state = state_arc.lock().await;
                                 state.show_error(err);
                                 state.agent_state = AgentState::Error;
                                 state.status.message = "AI 出错".to_string();
-                                needs_redraw = true;
                             }
                             Event::SessionTitle(session_id, title) => {
                                 let mut state = state_arc.lock().await;
                                 state.update_session_title(session_id, title);
-                                needs_redraw = true;
                             }
+                            Event::StartMcp(name) => {
+                                let state_clone = state_arc.clone();
+                                let tx = event_sender.clone();
+                                tokio::spawn(async move {
+                                    let result = {
+                                        let mut state = state_clone.lock().await;
+                                        state.start_mcp_client(&name).await
+                                    };
+                                    let msg = match &result {
+                                        Ok(_) => format!("MCP '{}' started successfully, tools registered.", name),
+                                        Err(e) => format!("MCP '{}' failed to start: {}", name, e),
+                                    };
+                                    let mut state = state_clone.lock().await;
+                                    state.current_session_mut().messages.push(Message::new("system", &msg));
+                                    state.auto_scroll = true;
+                                    let _ = tx.send(Event::Tick);
+                                });
+                            }
+                            Event::McpStarted(_, _) => {}
+                            // Resize 由 draw_if_changed 里的尺寸比对覆盖
                             _ => {}
-                        }
-
-                        if needs_redraw {
-                            let mut state = state_arc.lock().await;
-                            terminal.draw(|f| {
-                                ui::draw(f, &mut state);
-                            })?;
                         }
                     }
                 }
@@ -309,6 +302,25 @@ impl App {
             }
         }
 
+        Ok(())
+    }
+
+    /// 只在渲染签名或终端尺寸变化时重建这一帧。
+    ///
+    /// 未变化时既不重建 Buffer 也不写任何字节 —— `Terminal::draw` 末尾会无条件
+    /// show_cursor/set_cursor,所以"少画一次"省掉的是整条重绘链路,而不只是 diff。
+    async fn draw_if_changed<B: ratatui::backend::Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        state_arc: &Arc<Mutex<AppState>>,
+    ) -> Result<()> {
+        let size = terminal.size()?;
+        let mut state = state_arc.lock().await;
+        if self.gate.should_draw(&state, (size.width, size.height)) {
+            terminal.draw(|f| {
+                ui::draw(f, &mut state);
+            })?;
+        }
         Ok(())
     }
 }

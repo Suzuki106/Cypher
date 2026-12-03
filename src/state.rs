@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
 use std::sync::Arc;
@@ -17,6 +17,8 @@ use crate::api::types::Message;
 use crate::config::Config;
 use crate::event::Event;
 use crate::skills::SkillManager;
+use crate::mcp::McpManager;
+use crate::mcp::client::McpClient;
 use crate::state_machine::AgentState;
 
 #[derive(Debug, Clone)]
@@ -61,12 +63,16 @@ pub struct AppState {
     pub rollback_selected: usize,
     pub show_skill_selector: bool,
     pub skill_selector_selected: usize,
+    pub show_mcp_selector: bool,
+    pub mcp_selector_selected: usize,
     pub thinking_mode: bool,
     pub think_content: String,
     pub auto_scroll: bool,
     pub max_scroll: u16,
     pub cwd: PathBuf,
     pub skill_manager: SkillManager,
+    pub mcp_manager: McpManager,
+    pub mcp_clients: HashMap<String, Arc<Mutex<McpClient>>>,
     pub terminal_blocks: Vec<TerminalBlock>,
     pub terminal_hit_areas: Vec<(u16, u16, usize)>,
     pub cancel_request: Arc<AtomicBool>,
@@ -194,6 +200,7 @@ impl AppState {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
         let skill_manager = SkillManager::new()?;
+        let mcp_manager = McpManager::new()?;
 
         Ok(Self {
             config,
@@ -216,12 +223,16 @@ impl AppState {
             rollback_selected: 0,
             show_skill_selector: false,
             skill_selector_selected: 0,
+            show_mcp_selector: false,
+            mcp_selector_selected: 0,
             thinking_mode: true,
             think_content: String::new(),
             auto_scroll: true,
             max_scroll: 0,
             cwd,
             skill_manager,
+            mcp_manager,
+            mcp_clients: HashMap::new(),
             terminal_blocks: Vec::new(),
             terminal_hit_areas: Vec::new(),
             cancel_request: Arc::new(AtomicBool::new(false)),
@@ -482,7 +493,47 @@ impl AppState {
                 let tool_result_str;
                 let mut block_idx_for_msg = None;
 
-                if tool_name == "run_terminal_command" {
+                let mcp_name = {
+                    let state = arc_state.lock().await;
+                    let mut found = None;
+                    for (name, _) in state.mcp_clients.iter() {
+                        if let Some(client) = state.mcp_clients.get(name) {
+                            if let Ok(client_guard) = client.try_lock() {
+                                let tools = client_guard.tools.lock().await;
+                                if tools.iter().any(|t| t.name == tool_name) {
+                                    found = Some(name.clone());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    found
+                };
+
+                if let Some(mcp_name) = mcp_name {
+                    let client_opt = {
+                        let state = arc_state.lock().await;
+                        state.mcp_clients.get(&mcp_name).cloned()
+                    };
+                    if let Some(client_arc) = client_opt {
+                        let client_guard = client_arc.lock().await;
+                        let timeout = config.timeout_secs;
+                        match client_guard.call_tool(&tool_name, tool_args, timeout).await {
+                            Ok(value) => {
+                                tool_result_str = if let Some(s) = value.as_str() {
+                                    s.to_string()
+                                } else {
+                                    value.to_string()
+                                };
+                            }
+                            Err(e) => {
+                                tool_result_str = format!("MCP call error: {}", e);
+                            }
+                        }
+                    } else {
+                        tool_result_str = format!("MCP client '{}' not found", mcp_name);
+                    }
+                } else if tool_name == "run_terminal_command" {
                     let cmd = if tool_args.is_string() {
                         let s = tool_args.as_str().unwrap_or("");
                         let v: Value = serde_json::from_str(s).unwrap_or(Value::Null);
@@ -613,7 +664,6 @@ impl AppState {
                     } else {
                         "Error: Tavily API key not configured. Set CYPHER_TAVILY_API_KEY environment variable or in config.".to_string()
                     };
-                    // 创建搜索块
                     {
                         let mut state = arc_state.lock().await;
                         let block = TerminalBlock {
@@ -836,6 +886,77 @@ impl AppState {
             }
         }
         self.close_skill_selector();
+    }
+
+    // ---- MCP Methods ----
+
+    pub fn open_mcp_selector(&mut self) {
+        if let Err(e) = self.mcp_manager.load_mcps() {
+            tracing::warn!("Failed to reload MCPs: {}", e);
+        }
+        self.show_mcp_selector = true;
+        self.mcp_selector_selected = 0;
+    }
+
+    pub fn close_mcp_selector(&mut self) {
+        self.show_mcp_selector = false;
+    }
+
+    pub fn toggle_mcp_selector(&mut self) {
+        if self.show_mcp_selector {
+            self.close_mcp_selector();
+        } else {
+            self.open_mcp_selector();
+        }
+    }
+
+    pub fn select_mcp_by_index(&mut self, index: usize) {
+        if index < self.mcp_manager.mcps.len() {
+            let mcp_name = self.mcp_manager.mcps[index].schema.name.clone();
+            if let Some(content) = self.mcp_manager.get_mcp_content(&mcp_name) {
+                let msg = Message::new("system", &format!("[MCP: {}]\n{}\n\nStarting MCP server...", mcp_name, content));
+                self.current_session_mut().messages.push(msg);
+                self.auto_scroll = true;
+                self.scroll_offset = 0;
+            }
+        }
+        self.close_mcp_selector();
+    }
+
+    pub fn get_selected_mcp_name(&self) -> Option<String> {
+        if self.show_mcp_selector && self.mcp_selector_selected < self.mcp_manager.mcps.len() {
+            Some(self.mcp_manager.mcps[self.mcp_selector_selected].schema.name.clone())
+        } else {
+            None
+        }
+    }
+
+    pub async fn start_mcp_client(&mut self, name: &str) -> Result<()> {
+        let mcp_schema = self.mcp_manager.mcps.iter()
+            .find(|m| m.schema.name == name)
+            .map(|m| m.schema.clone())
+            .ok_or_else(|| anyhow::anyhow!("MCP not found: {}", name))?;
+
+        if self.mcp_clients.contains_key(name) {
+            return Ok(());
+        }
+
+        let client = McpClient::new(
+            &mcp_schema.command,
+            &mcp_schema.args,
+            &mcp_schema.env,
+            self.config.timeout_secs,
+        ).await?;
+
+        let tools = client.get_tools().await;
+        for tool in tools {
+            if !self.config.tools.iter().any(|t| t.name == tool.name) {
+                self.config.tools.push(tool);
+            }
+        }
+
+        self.mcp_clients.insert(name.to_string(), Arc::new(Mutex::new(client)));
+        Ok(())
     }
 
     fn save_session(&self, session: &Session) -> Result<()> {

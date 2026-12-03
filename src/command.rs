@@ -38,7 +38,6 @@ pub fn execute(state: &mut AppState, input: &str) {
             state.open_session_selector();
         }
         "/skill" => {
-            // 像对话一样，由 System 输出 skills 列表
             let skill_list = state.skill_manager.skills.clone();
             let mut content = String::from("已安装的技能列表:\n");
             for (i, skill) in skill_list.iter().enumerate() {
@@ -52,9 +51,10 @@ pub fn execute(state: &mut AppState, input: &str) {
             state.auto_scroll = true;
             let _ = state.save_current_session();
         }
-        // 其他以 `/` 开头的输入（例如技能指令）将不在此处理，由 app.rs 判定为普通用户消息
+        "/mcp" => {
+            state.open_mcp_selector();
+        }
         _ => {
-            // 未知内置指令，仅提示错误，不处理技能（技能在 app.rs 中拦截）
             let msg = crate::api::types::Message::new("system", &format!("Unknown command: {}", cmd));
             state.current_session_mut().messages.push(msg);
         }
@@ -72,6 +72,7 @@ fn help_text() -> &'static str {
 /session       打开会话选择器
 /rollback      打开回退选择器
 /skill         由系统输出已安装技能列表
-/技能名        作为普通消息发送（AI 将自动读取技能内容并响应，例如 /interview 帮我做一场面试）
+/mcp           打开 MCP 选择器
+/技能名        作为普通消息发送（AI 将自动读取技能内容并响应）
 "#
 }

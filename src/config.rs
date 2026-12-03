@@ -31,7 +31,7 @@ fn default_theme() -> String {
     "default".to_string()
 }
 
-// 全新默认系统提示：明确三个工具，禁止终端网络访问
+// 全新默认系统提示：明确三个工具，禁止终端网络访问，增加 MCP 说明
 fn default_system_prompt() -> String {
     "You are an AI assistant in a terminal TUI environment with ReAct capability. \
      You MUST output ONLY PLAIN TEXT. \
@@ -57,6 +57,14 @@ fn default_system_prompt() -> String {
      - CORRECT EXAMPLE: If the user says 'What is the latest Rust version?', you must respond with a tool call: web_search(query='latest Rust version') and then provide the answer based on the result. \
      - If web_search returns an error (e.g., missing API key), inform the user clearly and do NOT attempt to work around it with terminal commands. \
      - You are explicitly PROHIBITED from using the terminal to access the internet for any purpose other than what the user explicitly requested (like running a specific command). \
+     \
+     MCP (Model Context Protocol) SUPPORT: \
+     Cypher supports loading external MCP servers that provide additional capabilities. \
+     These servers are defined in ~/.config/cypher/mcps/<name>/mcp.json and can be listed and loaded using the /mcp command. \
+     You do NOT have a direct tool to call MCP functions; instead, the user can type /mcp to open a selector to choose a configured MCP. \
+     Once selected, its description will be inserted as a system message to give you context about what the MCP can do. \
+     If the user asks about MCP or external services, you should inform them that they can use /mcp to see available MCP servers. \
+     You cannot invoke MCP methods directly; only the user can select one via the UI. \
      \
      You also have access to skills. Skills are predefined knowledge or instruction files stored in the skills directory. \
      You can list installed skills using the list_installed_skills tool. \
@@ -108,7 +116,7 @@ impl Config {
 
         let mut config = if config_path.exists() {
             let settings = config::Config::builder()
-                .add_source(config::File::from(config_path.as_path())) // 修复：使用 as_path()
+                .add_source(config::File::from(config_path.as_path()))
                 .add_source(config::Environment::with_prefix("CYPHER"))
                 .build()?;
             settings.try_deserialize::<Config>()?
@@ -123,11 +131,22 @@ impl Config {
         if config.system_prompt.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
             config.system_prompt = Some(default_system_prompt());
         } else {
-            // 2. 如果用户自定义了 system_prompt，检查是否提及 web_search
-            let prompt = config.system_prompt.as_ref().unwrap();
-            if !prompt.contains("web_search") && !prompt.contains("web search") {
-                // 追加强制约束
-                let new_prompt = format!("{}{}", prompt, web_search_force_append());
+            // 先克隆一份字符串，避免借用冲突
+            let prompt_str = config.system_prompt.as_ref().unwrap().clone();
+            let mut new_prompt = prompt_str.clone();
+
+            // 检查是否需要追加 web_search 约束
+            if !prompt_str.contains("web_search") && !prompt_str.contains("web search") {
+                new_prompt.push_str(&web_search_force_append());
+            }
+
+            // 检查是否需要追加 MCP 说明
+            if !prompt_str.contains("MCP") && !prompt_str.contains("/mcp") {
+                new_prompt.push_str("\n\nMCP (Model Context Protocol) is supported. Users can type /mcp to select and load external MCP servers. You do not have a direct MCP tool; guide users to use /mcp.");
+            }
+
+            // 只有发生变化时才赋值
+            if new_prompt != prompt_str {
                 config.system_prompt = Some(new_prompt);
             }
         }

@@ -15,6 +15,8 @@ pub enum Event {
     ApiError(String),
     Resize(u16, u16),
     SessionTitle(Uuid, String),
+    StartMcp(String),
+    McpStarted(String, Result<(), String>),
 }
 
 pub struct EventHandler {
